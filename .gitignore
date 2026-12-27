@@ -1,0 +1,5 @@
+/recoup
+/recoup.exe
+/dist/
+*.before-recoup*
+testdata/fuzz/
