@@ -7,9 +7,9 @@ files already in the system's cache.
 
 | Command | Time | Slowest run |
 |---|---|---|
-| `recoup d0/f0.go` (one file) | 0.36 s | 0.73 s |
-| `recoup d0` (a folder of 200 files) | 0.31 s | 0.36 s |
-| `recoup .` (everything) | 0.51 s | 0.59 s |
+| `recoup d0/f0.go` (one file) | 0.34 s | 0.64 s |
+| `recoup d0` (a folder of 200 files) | 0.28 s | 0.28 s |
+| `recoup .` (everything) | 0.46 s | 0.48 s |
 
 Repeat it with `go run ./bench/speed`; `-files`, `-logs` and `-runs` change the size.
 
