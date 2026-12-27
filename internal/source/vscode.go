@@ -150,15 +150,7 @@ func uriPath(uri string) (string, bool) {
 	return u.Path, true
 }
 
-// readFile reads a regular file that is not too large to handle.
-func readFile(p string) ([]byte, bool) {
-	st, err := os.Stat(p)
-	if err != nil || !st.Mode().IsRegular() || st.Size() > core.MaxFile {
-		return nil, false
-	}
-	b, err := os.ReadFile(p)
-	return b, err == nil
-}
+func readFile(p string) ([]byte, bool) { return core.ReadFile(p) }
 
 // globQuote escapes a directory name for filepath.Glob. Windows has no escape
 // character there, but its names cannot contain * or ? either.

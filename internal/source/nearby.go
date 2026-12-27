@@ -60,7 +60,7 @@ func (s Nearby) Scan(ctx context.Context, c *core.Collector) core.Report {
 		if from, ok := copyOf(p); ok {
 			if _, in := c.Scope.Match(from); in {
 				if b, ok := readFile(p); ok {
-					c.AddVersion(core.Version{Path: from, Time: modTime(p), Source: "Project files", Detail: filepath.Base(p), Content: b})
+					c.AddVersion(core.Version{Path: from, Time: modTime(p), Source: "Project files", Detail: filepath.Base(p), Content: b, Planted: true})
 				}
 			}
 		}
@@ -113,7 +113,7 @@ func copyOf(p string) (string, bool) {
 
 func sourceMap(c *core.Collector, root, p string) {
 	st, err := os.Stat(p)
-	if err != nil || st.Size() > maxMap {
+	if err != nil || !st.Mode().IsRegular() || st.Size() > maxMap {
 		return
 	}
 	b, err := os.ReadFile(p)
@@ -155,7 +155,7 @@ func sourceMap(c *core.Collector, root, p string) {
 			// this is not called exact.
 			c.AddVersion(core.Version{
 				Path: from, Time: st.ModTime(), Source: "Source map", Detail: filepath.ToSlash(rel),
-				Confidence: core.Rebuilt, Content: []byte(*m.Contents[i]),
+				Confidence: core.Rebuilt, Content: []byte(*m.Contents[i]), Planted: true,
 			})
 		}
 	}

@@ -63,7 +63,7 @@ func (s Codex) Scan(ctx context.Context, c *core.Collector) core.Report {
 	var odd, broken atomic.Int64
 	var old oldest
 	each(ctx, logs, func(p string) {
-		n, err := codexLog(c, p, &old)
+		n, err := codexLog(ctx, c, p, &old)
 		odd.Add(int64(n))
 		if err != nil {
 			broken.Add(1)
@@ -79,7 +79,7 @@ func (s Codex) Scan(ctx context.Context, c *core.Collector) core.Report {
 	return rep
 }
 
-func codexLog(c *core.Collector, p string, old *oldest) (odd int, err error) {
+func codexLog(ctx context.Context, c *core.Collector, p string, old *oldest) (odd int, err error) {
 	f, err := os.Open(p)
 	if err != nil {
 		return 0, err
@@ -96,7 +96,7 @@ func codexLog(c *core.Collector, p string, old *oldest) (odd int, err error) {
 	}
 	cwd := ""
 	first := true
-	err = eachLine(r, func(line []byte) {
+	err = eachLine(ctx, r, func(line []byte) {
 		changes := bytes.Contains(line, []byte(`"changes"`)) &&
 			(bytes.Contains(line, []byte(`"FileChange"`)) || bytes.Contains(line, []byte(`"patch_apply_end"`)))
 		if !first && !changes && !bytes.Contains(line, []byte(`"cwd"`)) {

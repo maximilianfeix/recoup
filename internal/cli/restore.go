@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -20,99 +22,130 @@ type write struct {
 	replace bool // target exists and may be replaced
 }
 
-// write puts the content in place. It creates the file under a temporary name
+// run puts the content in place. It creates the file under a temporary name
 // first, so a crash never leaves half a file, and it never replaces anything
-// unless the plan says so. It returns the path of the backup, if it made one.
-func (w write) run(root string) (backup string, err error) {
-	dir := filepath.Dir(w.target)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+// unless the plan says so. Everything goes through root, which refuses links
+// that lead out of the folder. It returns the path of the backup, if any.
+func (w write) run(root *os.Root) (backup string, err error) {
+	if core.Forbidden(w.target) {
+		return "", fmt.Errorf("%s is in a place recoup does not write to", w.target)
+	}
+	name, err := filepath.Rel(root.Name(), w.target)
+	if err != nil {
 		return "", err
 	}
-	if err := inside(root, dir); err != nil {
+	if !filepath.IsLocal(name) {
+		return "", fmt.Errorf("%s is outside %s", w.target, root.Name())
+	}
+	dir := filepath.Dir(name)
+	if err := root.MkdirAll(dir, 0o777); err != nil {
 		return "", err
 	}
-	mode := fs.FileMode(0o644)
-	st, err := os.Lstat(w.target)
-	switch {
-	case err == nil && !w.replace:
-		return "", fmt.Errorf("%s exists", w.target)
-	case err == nil && !st.Mode().IsRegular():
-		return "", fmt.Errorf("%s is not a regular file", w.target)
-	case err == nil:
-		mode = st.Mode().Perm()
-	case !errors.Is(err, fs.ErrNotExist):
-		return "", err
-	case private(w.target):
+	mode := fs.FileMode(0o666) // less what the umask takes away
+	if private(name) {
 		mode = 0o600
 	}
-	tmp, err := os.CreateTemp(dir, ".recoup-*")
-	if err != nil {
+	st, err := root.Lstat(name)
+	exists := err == nil
+	switch {
+	case exists && !w.replace:
+		return "", fmt.Errorf("%s exists", w.target)
+	case exists && !st.Mode().IsRegular():
+		return "", fmt.Errorf("%s is not a regular file", w.target)
+	case !exists && !errors.Is(err, fs.ErrNotExist):
 		return "", err
 	}
-	defer os.Remove(tmp.Name())
-	_, err = tmp.Write(w.entry.Content)
-	if err = errors.Join(err, tmp.Chmod(mode), tmp.Close()); err != nil {
+
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	tmp := filepath.Join(dir, ".recoup-"+hex.EncodeToString(b[:]))
+	defer func() { _ = root.Remove(tmp) }()
+	if err := create(root, tmp, w.entry.Content, mode); err != nil {
 		return "", err
 	}
-	if !w.replace {
+	if !exists {
 		// Link fails if the target appeared in the meantime. Not every file
 		// system can link, so fall back to an exclusive create.
-		if err := os.Link(tmp.Name(), w.target); err == nil {
+		if root.Link(tmp, name) == nil {
 			return "", nil
 		}
-		return "", create(w.target, w.entry.Content, mode)
+		return "", create(root, name, w.entry.Content, mode)
 	}
-	old, err := os.ReadFile(w.target)
+	if err := root.Chmod(tmp, st.Mode().Perm()); err != nil {
+		return "", err
+	}
+	kept, err := keep(root, name, st.Mode().Perm())
 	if err != nil {
 		return "", err
 	}
-	if backup, err = keep(w.target, old, mode); err != nil {
-		return "", err
+	if err := root.Rename(tmp, name); err != nil {
+		return "", fmt.Errorf("%w (nothing was replaced; %s is a copy of the file)", err, kept)
 	}
-	return backup, os.Rename(tmp.Name(), w.target)
+	return filepath.Join(root.Name(), kept), nil
 }
 
-func create(p string, content []byte, mode fs.FileMode) error {
-	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+func create(root *os.Root, name string, content []byte, mode fs.FileMode) error {
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return err
 	}
 	_, err = f.Write(content)
-	return errors.Join(err, f.Close())
+	return errors.Join(err, f.Sync(), f.Close())
 }
 
-// keep saves content next to p under a name that is still free.
-func keep(p string, content []byte, mode fs.FileMode) (string, error) {
-	name := p + backupSuffix
+// keep gives the current file a second name that is still free. The link holds
+// on to the old content when the first name is taken over.
+func keep(root *os.Root, name string, mode fs.FileMode) (string, error) {
+	backup := name + backupSuffix
 	for i := 2; i < 1000; i++ {
-		err := create(name, content, mode)
+		err := root.Link(name, backup)
+		if err != nil && !errors.Is(err, fs.ErrExist) {
+			var old []byte
+			if old, err = root.ReadFile(name); err == nil {
+				err = create(root, backup, old, mode)
+			}
+		}
 		if err == nil {
-			return name, nil
+			return backup, nil
 		}
 		if !errors.Is(err, fs.ErrExist) {
 			return "", err
 		}
-		name = fmt.Sprintf("%s%s-%d", p, backupSuffix, i)
+		backup = fmt.Sprintf("%s%s-%d", name, backupSuffix, i)
 	}
-	return "", fmt.Errorf("too many backups of %s", p)
+	return "", fmt.Errorf("too many backups of %s", name)
 }
 
-// inside refuses a directory that leads out of root through a link.
-func inside(root, dir string) error {
-	r, err1 := filepath.EvalSymlinks(root)
-	d, err2 := filepath.EvalSymlinks(dir)
-	if err := errors.Join(err1, err2); err != nil {
-		return err
-	}
-	rel, err := filepath.Rel(r, d)
+// linked returns the first link on the way from the project to p, or "". A
+// project can bring its own links, and --to must not follow one unnoticed.
+func linked(project, p string) string {
+	rel, err := filepath.Rel(project, p)
 	if err != nil || !filepath.IsLocal(rel) {
-		return fmt.Errorf("%s leads outside %s through a link", dir, root)
+		return ""
 	}
-	return nil
+	at := project
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		at = filepath.Join(at, part)
+		// Windows junctions are reported as irregular, not as symlinks.
+		if st, err := os.Lstat(at); err == nil && st.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+			return at
+		}
+	}
+	return ""
 }
 
 // private reports files that usually hold secrets.
 func private(p string) bool {
 	b := strings.ToLower(filepath.Base(p))
-	return strings.HasPrefix(b, ".env") || strings.HasPrefix(b, "id_") || strings.HasSuffix(b, ".pem") || strings.HasSuffix(b, ".key")
+	for _, s := range []string{".env", "id_", ".npmrc", ".netrc", "_netrc", ".pypirc", ".pgpass", "credentials", "secret"} {
+		if strings.HasPrefix(b, s) {
+			return true
+		}
+	}
+	for _, s := range []string{".pem", ".key", ".p12", ".pfx", ".kdbx", ".tfstate", ".tfvars"} {
+		if strings.HasSuffix(b, s) {
+			return true
+		}
+	}
+	return false
 }

@@ -82,7 +82,7 @@ func (s Claude) Scan(ctx context.Context, c *core.Collector) core.Report {
 		defer f.Close()
 		first := true
 		backups := filepath.Join(dir, "file-history", strings.TrimSuffix(filepath.Base(p), ".jsonl"))
-		err = eachLine(f, func(line []byte) {
+		err = eachLine(ctx, f, func(line []byte) {
 			result := bytes.Contains(line, []byte(`"toolUseResult"`)) && bytes.Contains(line, []byte(`"filePath"`))
 			backup := bytes.Contains(line, []byte(`"backupFileName"`))
 			if !first && !result && !backup {

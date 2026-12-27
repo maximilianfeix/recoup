@@ -56,6 +56,19 @@ func clean(s string) string {
 	}, s)
 }
 
+// screen is clean for whole files: it keeps line breaks and tabs.
+func screen(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if r == '\r' {
+			return -1
+		}
+		return []rune(clean(string(r)))[0]
+	}, s)
+}
+
 // pad fills s with spaces to n columns, counting characters.
 func pad(s string, n int) string {
 	if w := utf8.RuneCountInString(s); w < n {

@@ -81,6 +81,30 @@ func CleanPath(p string) string {
 	return filepath.Clean(p)
 }
 
+// Forbidden reports paths recoup neither lists nor writes. Git runs hooks and
+// configured programs from its own folder, so a file there is never just data,
+// and a colon in a Windows name addresses a hidden stream of another file.
+func Forbidden(p string) bool {
+	rest := p[len(filepath.VolumeName(p)):]
+	if runtime.GOOS == "windows" && strings.Contains(rest, ":") {
+		return true
+	}
+	for _, part := range strings.FieldsFunc(rest, func(r rune) bool { return r == '/' || r == filepath.Separator }) {
+		// Windows and macOS accept several spellings of the same name.
+		part = strings.ToLower(strings.TrimRight(part, ". "))
+		part = strings.Map(func(r rune) rune {
+			if r >= 0x200b && r <= 0x200f || r >= 0x202a && r <= 0x202e || r >= 0x206a && r <= 0x206f || r == 0xfeff {
+				return -1 // HFS+ ignores these characters
+			}
+			return r
+		}, part)
+		if part == ".git" || strings.HasPrefix(part, "git~") {
+			return true
+		}
+	}
+	return false
+}
+
 // Key is the form of a path used for comparison.
 func Key(p string) string {
 	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {

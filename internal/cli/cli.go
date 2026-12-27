@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/maximilianfeix/recoup/internal/core"
 	"github.com/maximilianfeix/recoup/internal/source"
@@ -47,7 +48,8 @@ Options
       --overwrite       also replace files that exist (keeps a .before-recoup copy)
   -n, --dry-run         show what restore would write
   -y, --yes             restore a folder without asking
-  -a, --all             include files that were probably deleted on purpose
+  -a, --all             include files probably deleted on purpose, and files known
+                        only from the project itself (source maps, *.orig, ...)
       --wait <time>     how long to search, default 20s
       --json            machine-readable output
   -h, --help            show this help
@@ -63,7 +65,8 @@ type app struct {
 	now      time.Time
 	env      source.Env
 	in       io.Reader
-	tty      bool
+	tty      bool // someone can answer a question
+	screen   bool // stdout is a terminal
 }
 
 // Main runs recoup and returns its exit code.
@@ -74,7 +77,8 @@ func Main(argv []string, stdout, stderr io.Writer) int {
 		return exitError
 	}
 	a := app{out: stdout, err: stderr, st: newStyle(stdout, os.Getenv), now: time.Now(), env: env, in: os.Stdin}
-	a.tty = isTerminal(stdout) && isCharDevice(os.Stdin)
+	a.screen = isTerminal(stdout)
+	a.tty = a.screen && isCharDevice(os.Stdin)
 	return a.run(argv)
 }
 
@@ -145,7 +149,7 @@ func (a app) scan(ctx context.Context, path string, before time.Time) (scan, err
 	}
 	c := core.NewCollector(scope)
 	reports := source.Scan(ctx, source.All(a.env), c)
-	s := scan{scope: scope, reports: reports, Result: c.Build(before)}
+	s := scan{scope: scope, reports: reports, Result: c.Build(ctx, before)}
 	s.took = time.Since(start)
 	return s, nil
 }
@@ -376,6 +380,9 @@ func (a app) warnings(s scan) {
 	if s.TooBig > 0 {
 		fmt.Fprintf(a.err, "%s %s larger than 20 MB skipped\n", a.st.yellow("note"), count(s.TooBig, "version", "versions"))
 	}
+	if s.Full {
+		fmt.Fprintf(a.err, "%s more than 1 GB of versions found, the rest was skipped; name a smaller folder\n", a.st.yellow("note"))
+	}
 	if s.Unapplied > 0 {
 		fmt.Fprintf(a.err, "%s %s in agent logs could not be rebuilt, because no matching full version survived\n", a.st.yellow("note"), count(s.Unapplied, "edit", "edits"))
 	}
@@ -462,13 +469,23 @@ func (a app) print(ctx context.Context, o options) int {
 		return a.fail("%v", err)
 	}
 	if o.command == "show" {
-		_, _ = a.out.Write(e.Content)
+		if a.screen {
+			if !core.IsText(e.Content) {
+				return a.fail("this is a binary file; send it to a file or use restore --to")
+			}
+			fmt.Fprint(a.out, screen(string(e.Content)))
+			return exitOK
+		}
+		if _, err := a.out.Write(e.Content); err != nil {
+			return a.fail("%v", err)
+		}
 		return exitOK
 	}
 	now, name := []byte(nil), clean(o.args[0])
 	if h.Exists {
-		if now, err = os.ReadFile(h.Path); err != nil {
-			return a.fail("%v", err)
+		var ok bool
+		if now, ok = core.ReadFile(h.Path); !ok {
+			return a.fail("%s cannot be read as it is now", name)
 		}
 	}
 	if !core.IsText(now) || !core.IsText(e.Content) {
@@ -481,6 +498,9 @@ func (a app) print(ctx context.Context, o options) int {
 	}
 	for _, l := range strings.SplitAfter(d, "\n") {
 		text := strings.TrimSuffix(l, "\n")
+		if a.screen {
+			text = screen(text)
+		}
 		switch {
 		case strings.HasPrefix(l, "+"):
 			text = a.st.green(text)
@@ -510,6 +530,9 @@ func (a app) restore(ctx context.Context, o options) int {
 		if root, err = filepath.Abs(o.to); err != nil {
 			return a.fail("%v", err)
 		}
+		if l := linked(s.scope.Root, root); l != "" {
+			return a.fail("%s is a link inside the project; name the folder it leads to", clean(l))
+		}
 	}
 	h := s.file()
 	if h != nil {
@@ -537,7 +560,7 @@ func (a app) restoreFile(s scan, h *core.History, o options, root string) int {
 
 func (a app) restoreDir(s scan, o options, root string) int {
 	var plan []write
-	settled, kept := 0, 0
+	settled, kept, planted := 0, 0, 0
 	for i := range s.Histories {
 		h := &s.Histories[i]
 		e := h.Best()
@@ -546,6 +569,12 @@ func (a app) restoreDir(s scan, o options, root string) int {
 		}
 		if h.Settled && !o.all {
 			settled++
+			continue
+		}
+		// Whoever made the project decides what is in its source maps and
+		// leftover copies, so they are only written back when asked for.
+		if e.Planted && !o.all && o.to == "" {
+			planted++
 			continue
 		}
 		w := write{target: h.Path, entry: e, replace: o.overwrite}
@@ -566,6 +595,9 @@ func (a app) restoreDir(s scan, o options, root string) int {
 	}
 	if settled > 0 {
 		fmt.Fprintln(a.err, a.st.dim(fmt.Sprintf("%s gone before the last commit, probably on purpose, left out. --all includes them.", count(settled, "file was", "files were"))))
+	}
+	if planted > 0 {
+		fmt.Fprintln(a.err, a.st.dim(fmt.Sprintf("%s known only from the project itself (source maps, leftover copies), left out. Check, then use --all or --to.", count(planted, "file is", "files are"))))
 	}
 	if len(plan) == 0 {
 		fmt.Fprintln(a.out, "Nothing to restore.")
@@ -610,9 +642,14 @@ func (a app) writeAll(s scan, plan []write, root string, o options) int {
 			return a.fail("%v", err)
 		}
 	}
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		return a.fail("%v", err)
+	}
+	defer dir.Close()
 	done, failed := 0, 0
 	for _, w := range plan {
-		backup, err := w.run(root)
+		backup, err := w.run(dir)
 		if err != nil {
 			failed++
 			fmt.Fprintf(a.err, "%s %s: %s\n", a.st.red("failed"), clean(short(w.target)), clean(err.Error()))
@@ -742,14 +779,32 @@ func (a app) sources(ctx context.Context, o options) int {
 	return exitOK
 }
 
-// quote makes a path safe to paste into a shell if it needs it.
+// quote makes a path safe to paste into a shell.
 func quote(p string) string {
 	p = clean(p)
-	if !strings.ContainsAny(p, " \t'\"$&()[]{};|<>*?!`#") {
+	if strings.HasPrefix(p, "-") {
+		p = "." + string(filepath.Separator) + p
+	}
+	plain := func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("_-+=./:", r) || r == filepath.Separator
+	}
+	if strings.IndexFunc(p, func(r rune) bool { return !plain(r) }) < 0 {
 		return p
 	}
-	if filepath.Separator == '\\' {
-		return `"` + p + `"` // a Windows name cannot contain a quote
+	if filepath.Separator == '/' {
+		return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
 	}
-	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
+	// Double quotes work in every Windows shell, but PowerShell expands $ and
+	// ` in them and also ends a string at a typographic quote.
+	if !strings.ContainsAny(p, "$`\u2018\u2019\u201a\u201b\u201c\u201d\u201e") {
+		return `"` + p + `"`
+	}
+	var b strings.Builder
+	for _, r := range p {
+		if strings.ContainsRune("'\u2018\u2019\u201a\u201b", r) {
+			b.WriteRune(r)
+		}
+		b.WriteRune(r)
+	}
+	return "'" + b.String() + "'"
 }

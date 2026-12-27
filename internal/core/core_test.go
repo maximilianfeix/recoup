@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -145,7 +146,7 @@ func TestBuildMergesSameContent(t *testing.T) {
 	p := filepath.Join(dir, "f.txt")
 	c.AddVersion(Version{Path: p, Time: at(1), Source: "log", Confidence: Rebuilt, Content: []byte("x\ny")})
 	c.AddVersion(Version{Path: p, Time: at(0), Source: "editor", Content: []byte("x\r\ny\r\n")})
-	h := c.Build(time.Time{}).Histories
+	h := c.Build(context.Background(), time.Time{}).Histories
 	if len(h) != 1 || len(h[0].Entries) != 1 {
 		t.Fatalf("got %+v", h)
 	}
@@ -162,7 +163,7 @@ func TestBuildBefore(t *testing.T) {
 	c.AddVersion(Version{Path: p, Time: at(1), Content: []byte("old")})
 	c.AddVersion(Version{Path: p, Time: at(9), Content: []byte("new")})
 	c.AddVersion(Version{Path: p, Content: []byte("undated")})
-	h := c.Build(at(5)).Histories
+	h := c.Build(context.Background(), at(5)).Histories
 	if len(h) != 1 || len(h[0].Entries) != 1 || string(h[0].Entries[0].Content) != "old" {
 		t.Fatalf("got %+v", h)
 	}
@@ -175,7 +176,7 @@ func TestBestSkipsGuessesAndEmptyFiles(t *testing.T) {
 	c.AddVersion(Version{Path: p, Time: at(1), Content: []byte("good")})
 	c.AddVersion(Version{Path: p, Time: at(2), Content: []byte("\n")})
 	c.AddVersion(Version{Path: p, Time: at(3), Confidence: Guess, Content: []byte("guess")})
-	if b := c.Build(time.Time{}).Histories[0].Best(); b == nil || string(b.Content) != "good" {
+	if b := c.Build(context.Background(), time.Time{}).Histories[0].Best(); b == nil || string(b.Content) != "good" {
 		t.Fatalf("got %+v", b)
 	}
 }
@@ -188,7 +189,7 @@ func TestNamelessBlobs(t *testing.T) {
 	c.AddVersion(Version{Path: filepath.Join(dir, "other.go"), Time: at(1), Content: []byte("package other\nvar unrelated = true\nvar more = 1\n")})
 	c.AddBlob(Blob{ID: "aaaaaaaaaa", Time: at(2), Content: []byte(strings.Replace(text, "return sum", "return sum * 2", 1))})
 	c.AddBlob(Blob{ID: "bbbbbbbbbb", Content: []byte("something else\nentirely different\nthan the others\n")})
-	r := c.Build(time.Time{})
+	r := c.Build(context.Background(), time.Time{})
 	if len(r.Unnamed) != 1 || r.Unnamed[0].ID != "bbbbbbbbbb" {
 		t.Fatalf("unnamed: %+v", r.Unnamed)
 	}

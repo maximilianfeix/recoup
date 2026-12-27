@@ -2,8 +2,10 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"os"
 	"sort"
 	"sync"
@@ -43,6 +45,9 @@ type Version struct {
 	Detail     string
 	Confidence Confidence
 	Content    []byte
+	// Planted is set for content that comes from the project folder itself.
+	// Whoever made the project controls it, so it never wins over other finds.
+	Planted bool
 }
 
 // Blob is content whose file name is unknown.
@@ -74,17 +79,38 @@ type Collector struct {
 	headTime time.Time
 	ignored  func(string) bool
 	tooBig   int
+	bytes    int
+	full     bool
+	contents map[[32]byte][]byte
+}
+
+// maxBytes bounds how much content one scan keeps in memory.
+const maxBytes = 1 << 30
+
+// intern stores equal content once. The caller holds the lock.
+func (c *Collector) intern(b []byte) ([]byte, bool) {
+	k := sha256.Sum256(b)
+	if have, ok := c.contents[k]; ok {
+		return have, true
+	}
+	if c.bytes+len(b) > maxBytes {
+		c.full = true
+		return nil, false
+	}
+	c.bytes += len(b)
+	c.contents[k] = b
+	return b, true
 }
 
 // NewCollector returns an empty collector for scope.
 func NewCollector(scope Scope) *Collector {
-	return &Collector{Scope: scope, inHead: map[string]bool{}}
+	return &Collector{Scope: scope, inHead: map[string]bool{}, contents: map[[32]byte][]byte{}}
 }
 
 // AddVersion records v if its path is in scope.
 func (c *Collector) AddVersion(v Version) {
 	p, ok := c.Scope.Match(v.Path)
-	if !ok {
+	if !ok || Forbidden(p) {
 		return
 	}
 	v.Path = p
@@ -94,13 +120,16 @@ func (c *Collector) AddVersion(v Version) {
 		c.tooBig++
 		return
 	}
+	if v.Content, ok = c.intern(v.Content); !ok {
+		return
+	}
 	c.versions = append(c.versions, v)
 }
 
 // AddPatch records an edit that has no full content of its own.
 func (c *Collector) AddPatch(p Patch) {
 	path, ok := c.Scope.Match(p.Path)
-	if !ok {
+	if !ok || Forbidden(path) {
 		return
 	}
 	p.Path = path
@@ -112,8 +141,11 @@ func (c *Collector) AddPatch(p Patch) {
 // AddBlob records nameless content.
 func (c *Collector) AddBlob(b Blob) {
 	c.mu.Lock()
-	c.blobs = append(c.blobs, b)
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	var ok bool
+	if b.Content, ok = c.intern(b.Content); ok {
+		c.blobs = append(c.blobs, b)
+	}
 }
 
 // SetRepo records what the last commit contains. ignored may be nil.
@@ -131,6 +163,7 @@ type Entry struct {
 	Confidence Confidence
 	Sightings  []Sighting
 	OnDisk     bool // identical to the file as it is now
+	Planted    bool // only found inside the project folder, see Version.Planted
 }
 
 // SHA returns the content's SHA-256 in hex.
@@ -150,20 +183,28 @@ type History struct {
 }
 
 // Best returns the entry that a plain restore should use. Guesses are never
-// chosen, and an empty file only if nothing else survived.
+// chosen, an empty file or a copy from the project folder only if nothing
+// else survived.
 func (h History) Best() *Entry {
-	var empty *Entry
+	var planted, empty *Entry
 	for i := range h.Entries {
 		e := &h.Entries[i]
 		if e.Confidence == Guess || e.OnDisk {
 			continue
 		}
-		if len(bytes.TrimSpace(e.Content)) > 0 {
+		switch {
+		case len(bytes.TrimSpace(e.Content)) == 0:
+			if empty == nil {
+				empty = e
+			}
+		case !e.Planted:
 			return e
+		case planted == nil:
+			planted = e
 		}
-		if empty == nil {
-			empty = e
-		}
+	}
+	if planted != nil {
+		return planted
 	}
 	return empty
 }
@@ -173,15 +214,16 @@ type Result struct {
 	Histories []History
 	Unnamed   []Blob // blobs that resembled no known file
 	TooBig    int
-	Unapplied int // logged edits with no version to apply them to
+	Unapplied int  // logged edits with no version to apply them to
+	Full      bool // the memory limit was reached and some versions are missing
 }
 
 // Build merges everything collected. Versions after before are ignored
 // unless before is zero.
-func (c *Collector) Build(before time.Time) Result {
+func (c *Collector) Build(ctx context.Context, before time.Time) Result {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	res := Result{TooBig: c.tooBig}
+	res := Result{TooBig: c.tooBig, Full: c.full}
 
 	byPath := map[string][]Version{}
 	name := map[string]string{}
@@ -215,7 +257,7 @@ func (c *Collector) Build(before time.Time) Result {
 		byPath[k] = append(byPath[k], rebuilt...)
 		res.Unapplied += left
 	}
-	named, unnamed := c.nameBlobs(byPath, name, disk)
+	named, unnamed := c.nameBlobs(ctx, byPath, name, disk)
 	for k, vs := range named {
 		byPath[k] = append(byPath[k], vs...)
 	}
@@ -243,19 +285,28 @@ func (c *Collector) Build(before time.Time) Result {
 }
 
 func readDisk(p string) ([]byte, bool) {
+	if _, err := os.Stat(p); err != nil {
+		return nil, false
+	}
+	b, _ := ReadFile(p)
+	return b, true
+}
+
+// ReadFile reads a regular file of at most MaxFile bytes. Devices and pipes
+// are refused, because a project can contain a link to one that never ends.
+func ReadFile(p string) ([]byte, bool) {
 	st, err := os.Stat(p)
+	if err != nil || !st.Mode().IsRegular() || st.Size() > MaxFile {
+		return nil, false
+	}
+	f, err := os.Open(p)
 	if err != nil {
 		return nil, false
 	}
-	if st.IsDir() || st.Size() > MaxFile {
-		return nil, true
-	}
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return nil, true
-	}
-	if b == nil {
-		b = []byte{}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, MaxFile+1))
+	if err != nil || len(b) > MaxFile {
+		return nil, false
 	}
 	return b, true
 }
@@ -282,7 +333,7 @@ func merge(vs []Version, disk []byte, exists bool, before time.Time) []Entry {
 		k := textKey(v.Content)
 		g := groups[k]
 		if g == nil {
-			g = &group{Entry: Entry{Confidence: v.Confidence, Content: v.Content}, bestTime: v.Time}
+			g = &group{Entry: Entry{Confidence: v.Confidence, Content: v.Content, Planted: true}, bestTime: v.Time}
 			groups[k] = g
 		} else if v.Confidence < g.Confidence || v.Confidence == g.Confidence && bytes.Contains(v.Content, []byte("\r\n")) {
 			// Prefer the copy closest to the original bytes.
@@ -291,6 +342,7 @@ func merge(vs []Version, disk []byte, exists bool, before time.Time) []Entry {
 		if v.Time.After(g.Time) {
 			g.Time = v.Time
 		}
+		g.Planted = g.Planted && v.Planted
 		g.Sightings = append(g.Sightings, Sighting{v.Source, v.Detail, v.Time})
 	}
 	var out []Entry

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"fmt"
 	"hash/maphash"
 	"strings"
@@ -9,6 +10,9 @@ import (
 // minShare is how much of a nameless blob must be known from one file before
 // recoup says it probably was that file.
 const minShare = 0.6
+
+// maxShared is how many files may contain a line before it stops being a clue.
+const maxShared = 50
 
 var seed = maphash.MakeSeed()
 
@@ -25,12 +29,15 @@ func lineSet(b []byte) map[uint64]bool {
 
 // nameBlobs assigns nameless blobs to the file whose versions share most of
 // their lines. The caller holds the lock.
-func (c *Collector) nameBlobs(byPath map[string][]Version, name map[string]string, disk map[string][]byte) (map[string][]Version, []Blob) {
+func (c *Collector) nameBlobs(ctx context.Context, byPath map[string][]Version, name map[string]string, disk map[string][]byte) (map[string][]Version, []Blob) {
 	if len(c.blobs) == 0 {
 		return nil, nil
 	}
 	// Files that are unchanged on disk are candidates too.
 	for _, p := range c.tracked {
+		if ctx.Err() != nil {
+			break
+		}
 		k := Key(p)
 		if _, seen := name[k]; !seen {
 			if b, ok := readDisk(p); ok && b != nil && len(b) <= 1<<20 && IsText(b) {
@@ -64,6 +71,10 @@ func (c *Collector) nameBlobs(byPath map[string][]Version, name map[string]strin
 	out := map[string][]Version{}
 	var rest []Blob
 	for _, b := range c.blobs {
+		if ctx.Err() != nil {
+			rest = append(rest, b)
+			continue
+		}
 		if _, known := exact[textKey(b.Content)]; known {
 			continue // the same content is already listed under its real name
 		}
@@ -76,8 +87,10 @@ func (c *Collector) nameBlobs(byPath map[string][]Version, name map[string]strin
 		}
 		hits := map[string]int{}
 		for h := range set {
-			for _, k := range files[h] {
-				hits[k]++
+			if len(files[h]) <= maxShared {
+				for _, k := range files[h] {
+					hits[k]++
+				}
 			}
 		}
 		best, second, bestKey := 0, 0, ""

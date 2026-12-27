@@ -93,7 +93,7 @@ func logFiles(root string, suffixes ...string) []string {
 func each[T any](ctx context.Context, items []T, fn func(T)) {
 	ch := make(chan T)
 	var wg sync.WaitGroup
-	for range min(len(items), runtime.NumCPU()) {
+	for range min(len(items), runtime.NumCPU(), 8) {
 		wg.Go(func() {
 			for it := range ch {
 				fn(it)
@@ -111,13 +111,16 @@ func each[T any](ctx context.Context, items []T, fn func(T)) {
 }
 
 // maxLine bounds one log line. Lines with pasted images can be very long.
-const maxLine = 128 << 20
+const maxLine = 64 << 20
 
 // eachLine calls fn for every line. The slice is only valid during the call.
-func eachLine(r io.Reader, fn func([]byte)) error {
+func eachLine(ctx context.Context, r io.Reader, fn func([]byte)) error {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 1<<20), maxLine)
 	for sc.Scan() {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		fn(sc.Bytes())
 	}
 	return sc.Err()
