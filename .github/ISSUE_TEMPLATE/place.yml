@@ -1,0 +1,15 @@
+name: Another place to look
+description: A tool that keeps copies recoup does not read yet
+labels: [enhancement]
+body:
+  - type: input
+    id: tool
+    attributes:
+      label: Which tool, and where does it keep its copies?
+    validations:
+      required: true
+  - type: textarea
+    id: format
+    attributes:
+      label: What do you know about the format?
+      description: A link or a small invented example helps a lot. No real data, please.
