@@ -36,7 +36,8 @@ const usage = `recoup finds every version of a file that still exists on this ma
 
 Usage
   recoup [path]                  list versions of a file, or lost files in a folder
-  recoup show <file> [n]         print version n (default: the newest)
+  recoup show <file> [n]         print version n (default: the newest that is not
+                                 the file as it is now)
   recoup diff <file> [n]         compare version n with the file as it is now
   recoup restore <path> [n]      bring back a file, or all lost files in a folder
   recoup find <text> [folder]    search all versions, also of files without a name
@@ -134,11 +135,16 @@ func buildVersion() string {
 	return "(unknown)"
 }
 
+// maxRows is how much a list shows without --all.
+const maxRows = 20
+
 type scan struct {
 	core.Result
+	gone    bool // the path itself is missing, so nothing below it is "on purpose"
 	scope   core.Scope
 	reports []core.Report
 	took    time.Duration
+	stopped error // the search ended early, so something may be missing
 }
 
 func (a app) scan(ctx context.Context, path string, before time.Time) (scan, error) {
@@ -149,8 +155,12 @@ func (a app) scan(ctx context.Context, path string, before time.Time) (scan, err
 	}
 	c := core.NewCollector(scope)
 	reports := source.Scan(ctx, source.All(a.env), c)
-	s := scan{scope: scope, reports: reports, Result: c.Build(ctx, before)}
-	s.took = time.Since(start)
+	_, err = os.Stat(scope.Root)
+	s := scan{scope: scope, gone: err != nil, reports: reports, Result: c.Build(ctx, before)}
+	s.took, s.stopped = time.Since(start), ctx.Err()
+	if errors.Is(s.stopped, context.Canceled) {
+		return s, errors.New("interrupted")
+	}
 	return s, nil
 }
 
@@ -191,8 +201,8 @@ func (a app) list(ctx context.Context, o options) int {
 	}
 	defer a.warnings(s)
 	if h := s.file(); h != nil {
-		a.listFile(*h, path)
-		return exitOK
+		a.listFile(*h, path, o)
+		return exitCode(h.Other())
 	}
 	if st, err := os.Stat(s.scope.Root); err != nil && len(s.Histories) == 0 || err == nil && !st.IsDir() {
 		a.nothing(s, path)
@@ -201,7 +211,14 @@ func (a app) list(ctx context.Context, o options) int {
 	return a.listDir(s, path, o)
 }
 
-func (a app) listFile(h core.History, path string) {
+func exitCode(found bool) int {
+	if found {
+		return exitOK
+	}
+	return exitNothing
+}
+
+func (a app) listFile(h core.History, path string, o options) {
 	st := a.st
 	state := ""
 	if !h.Exists {
@@ -210,6 +227,10 @@ func (a app) listFile(h core.History, path string) {
 	fmt.Fprintf(a.out, "%s%s\n\n", st.bold(clean(path)), state)
 	fmt.Fprintln(a.out, st.dim("   #  last seen         lines  change       found in"))
 	for i, e := range h.Entries {
+		if i == maxRows && !o.all {
+			fmt.Fprintln(a.out, st.dim(fmt.Sprintf("      and %d older, --all shows them", len(h.Entries)-i)))
+			break
+		}
 		change := ""
 		lines := "binary"
 		if core.IsText(e.Content) {
@@ -236,6 +257,9 @@ func (a app) listFile(h core.History, path string) {
 		}
 	}
 	q := quote(path)
+	if o.beforeArg != "" { // the numbers are only right with the same limit
+		q += " --before " + quote(o.beforeArg)
+	}
 	if b := h.Best(); b != nil {
 		if h.Exists {
 			fmt.Fprintf(a.out, "%s  compare it with the file now\n", st.bold(fmt.Sprintf("recoup diff %s %d", q, b.N)))
@@ -273,25 +297,31 @@ func (a app) where(e core.Entry) string {
 func (a app) listDir(s scan, path string, o options) int {
 	st := a.st
 	var lost, changed []core.History
-	settled := 0
+	settled, planted, guesses := 0, 0, 0
 	for _, h := range s.Histories {
-		if h.Best() == nil {
+		b := h.Best()
+		if b == nil {
+			if h.Other() {
+				guesses++
+			}
 			continue
 		}
 		switch {
+		case b.Planted && !o.all:
+			planted++
 		case h.Exists:
 			changed = append(changed, h)
-		case h.Settled && !o.all:
+		case h.Settled && !o.all && !s.gone:
 			settled++
 		default:
 			lost = append(lost, h)
 		}
 	}
-	if len(lost)+len(changed)+settled == 0 {
+	if len(lost)+len(changed)+settled+planted+guesses == 0 {
 		a.nothing(s, path)
 		return exitNothing
 	}
-	limit := 20
+	limit := maxRows
 	if o.all {
 		limit = len(s.Histories)
 	}
@@ -317,10 +347,20 @@ func (a app) listDir(s scan, path string, o options) int {
 	table(count(len(lost), "lost file", "lost files")+" can come back", lost)
 	table(count(len(changed), "file has", "files have")+" other versions", changed)
 	if settled > 0 {
-		fmt.Fprintln(a.out, st.dim(fmt.Sprintf("%s left out: gone before the last commit, probably on purpose. --all shows them.", count(settled, "file", "files"))))
+		fmt.Fprintln(a.out, st.dim(fmt.Sprintf("%s left out, probably deleted on purpose. --all shows them.", count(settled, "file", "files"))))
+	}
+	if planted > 0 {
+		fmt.Fprintln(a.out, st.dim(fmt.Sprintf("%s only in source maps or leftover copies in the project. --all shows them.", count(planted, "file is", "files are"))))
+	}
+	if guesses > 0 {
+		fmt.Fprintln(a.out, st.dim(fmt.Sprintf("%s only a guessed version. Name the file to see it, or use --json.", count(guesses, "file has", "files have"))))
+	}
+	before := ""
+	if o.beforeArg != "" {
+		before = " --before " + quote(o.beforeArg)
 	}
 	if len(lost) > 0 {
-		fmt.Fprintf(a.out, "%s  bring back what is lost, newest version first\n", st.bold("recoup restore "+quote(path)))
+		fmt.Fprintf(a.out, "%s  bring back what is lost, newest version first\n", st.bold("recoup restore "+quote(path)+before))
 	}
 	example := lost
 	if len(example) == 0 {
@@ -331,7 +371,7 @@ func (a app) listDir(s scan, path string, o options) int {
 		if rel, err := filepath.Rel(mustCwd(), p); err == nil {
 			p = rel
 		}
-		fmt.Fprintf(a.out, "%s  see all versions of one file\n", st.bold("recoup "+quote(p)))
+		fmt.Fprintf(a.out, "%s  see all versions of one file\n", st.bold("recoup "+quote(p)+before))
 	}
 	return exitOK
 }
@@ -377,6 +417,9 @@ func (a app) warnings(s scan) {
 			fmt.Fprintf(a.err, "%s %s: %s\n", a.st.yellow("note"), r.Source, clean(w))
 		}
 	}
+	if s.stopped != nil {
+		fmt.Fprintf(a.err, "%s the search stopped after %s and is incomplete; --wait 5m gives it more time\n", a.st.yellow("note"), s.took.Round(100*time.Millisecond))
+	}
 	if s.TooBig > 0 {
 		fmt.Fprintf(a.err, "%s %s larger than 20 MB skipped\n", a.st.yellow("note"), count(s.TooBig, "version", "versions"))
 	}
@@ -419,11 +462,13 @@ func (a app) listJSON(s scan) int {
 		}
 		files = append(files, f)
 	}
-	a.writeJSON(map[string]any{"root": s.scope.Root, "files": files, "nameless_objects": len(s.Unnamed), "edits_not_rebuilt": s.Unapplied, "sources": s.reports})
-	if len(files) == 0 {
-		return exitNothing
+	a.writeJSON(map[string]any{"root": s.scope.Root, "files": files, "nameless_objects": len(s.Unnamed), "edits_not_rebuilt": s.Unapplied, "sources": s.reports, "complete": s.stopped == nil})
+	for _, h := range s.Histories {
+		if h.Other() {
+			return exitOK
+		}
 	}
-	return exitOK
+	return exitNothing
 }
 
 func (a app) writeJSON(v any) {
@@ -493,6 +538,10 @@ func (a app) print(ctx context.Context, o options) int {
 	}
 	d := core.Unified(now, e.Content, name+" (now)", fmt.Sprintf("%s (#%d, %s)", name, e.N, ago(e.Time, a.now)))
 	if d == "" {
+		if h.Exists && !bytes.Equal(now, e.Content) {
+			fmt.Fprintln(a.err, "Only line endings differ.")
+			return exitOK
+		}
 		fmt.Fprintln(a.err, "No difference.")
 		return exitOK
 	}
@@ -525,6 +574,9 @@ func (a app) restore(ctx context.Context, o options) int {
 		return a.fail("%v", err)
 	}
 	defer a.warnings(s)
+	if s.stopped != nil && !o.dryRun {
+		return a.fail("nothing was written, because a better version may be in a place not searched yet. Try again with --wait 5m")
+	}
 	root := s.scope.Existing()
 	if o.to != "" {
 		if root, err = filepath.Abs(o.to); err != nil {
@@ -567,7 +619,7 @@ func (a app) restoreDir(s scan, o options, root string) int {
 		if e == nil {
 			continue
 		}
-		if h.Settled && !o.all {
+		if h.Settled && !o.all && !s.gone {
 			settled++
 			continue
 		}
@@ -594,7 +646,7 @@ func (a app) restoreDir(s scan, o options, root string) int {
 		fmt.Fprintln(a.err, a.st.dim(fmt.Sprintf("%s on disk with other versions, left alone. --overwrite replaces them.", count(kept, "file is", "files are"))))
 	}
 	if settled > 0 {
-		fmt.Fprintln(a.err, a.st.dim(fmt.Sprintf("%s gone before the last commit, probably on purpose, left out. --all includes them.", count(settled, "file was", "files were"))))
+		fmt.Fprintln(a.err, a.st.dim(fmt.Sprintf("%s left out, probably deleted on purpose. --all includes them.", count(settled, "file was", "files were"))))
 	}
 	if planted > 0 {
 		fmt.Fprintln(a.err, a.st.dim(fmt.Sprintf("%s known only from the project itself (source maps, leftover copies), left out. Check, then use --all or --to.", count(planted, "file is", "files are"))))
@@ -633,8 +685,16 @@ func short(p string) string {
 
 func (a app) writeAll(s scan, plan []write, root string, o options) int {
 	if o.dryRun {
-		a.showPlan(plan)
-		fmt.Fprintf(a.out, "\n%s would be written. Nothing was changed.\n", count(len(plan), "file", "files"))
+		var free []write
+		for _, w := range plan {
+			if _, err := os.Lstat(w.target); err == nil && !w.replace {
+				fmt.Fprintf(a.err, "%s exists and would be left alone\n", clean(short(w.target)))
+				continue
+			}
+			free = append(free, w)
+		}
+		a.showPlan(free)
+		fmt.Fprintf(a.out, "\n%s would be written. Nothing was changed.\n", count(len(free), "file", "files"))
 		return exitOK
 	}
 	if o.to != "" {
@@ -647,7 +707,7 @@ func (a app) writeAll(s scan, plan []write, root string, o options) int {
 		return a.fail("%v", err)
 	}
 	defer dir.Close()
-	done, failed := 0, 0
+	done, failed, rebuilt := 0, 0, 0
 	for _, w := range plan {
 		backup, err := w.run(dir)
 		if err != nil {
@@ -657,6 +717,9 @@ func (a app) writeAll(s scan, plan []write, root string, o options) int {
 		}
 		done++
 		fmt.Fprintf(a.out, "%s %s  %s  %s\n", a.st.green("restored"), clean(short(w.target)), a.st.dim(ago(w.entry.Time, a.now)), a.where(*w.entry))
+		if w.entry.Confidence == core.Rebuilt && !w.entry.Planted {
+			rebuilt++
+		}
 		if backup != "" {
 			fmt.Fprintf(a.out, "         %s\n", a.st.dim("previous content is in "+clean(short(backup))))
 		}
@@ -667,6 +730,9 @@ func (a app) writeAll(s scan, plan []write, root string, o options) int {
 			fmt.Fprintf(a.out, ", %d failed", failed)
 		}
 		fmt.Fprintln(a.out, ".")
+	}
+	if rebuilt > 0 {
+		fmt.Fprintln(a.err, a.st.dim("Rebuilt means put together from logged edits. A change that no tool logged can be missing, so read it once."))
 	}
 	if failed > 0 {
 		return exitError

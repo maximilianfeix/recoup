@@ -11,9 +11,13 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,14 +35,18 @@ const (
 	maxBlobs   = 5000
 	maxBlob    = 2 << 20
 	maxTracked = 5000
+	maxCommits = 200
 )
 
 type repo struct {
-	ctx    context.Context
-	dir    string // an existing directory inside the work tree
-	prefix string // dir as seen from the top of the work tree, "" or "a/b/"
-	scope  core.Scope
-	spec   string // the scope as a pathspec relative to dir
+	ctx     context.Context
+	dir     string // an existing directory inside the work tree
+	top     string // the root of the work tree
+	common  string // the repository's folder, shared by all its work trees
+	scope   core.Scope
+	spec    string // the scope as a pathspec relative to dir
+	hasHead bool
+	c       *core.Collector
 }
 
 // hardened switches off every way in which git would start a program or
@@ -54,11 +62,7 @@ var hardened = []string{
 }
 
 func (r repo) cmd(args ...string) *exec.Cmd {
-	return r.run([]string{"--no-pager", "--literal-pathspecs"}, args...)
-}
-
-func (r repo) run(global []string, args ...string) *exec.Cmd {
-	all := append(append([]string{"-C", r.dir}, hardened...), global...)
+	all := append([]string{"-C", r.dir, "--no-pager"}, hardened...)
 	cmd := exec.CommandContext(r.ctx, "git", append(all, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1")
 	cmd.WaitDelay = time.Second
@@ -70,34 +74,41 @@ func (r repo) out(args ...string) (string, error) {
 	return string(b), err
 }
 
-// abs turns a path from the top of the work tree into an absolute one.
+// abs turns a path from the top of the work tree into an absolute one, and
+// reports whether it is in scope.
 func (r repo) abs(p string) (string, bool) {
-	rest, ok := strings.CutPrefix(p, r.prefix)
-	if !ok {
-		return "", false
+	p = filepath.Join(r.top, filepath.FromSlash(p))
+	if m, ok := r.scope.Match(p); ok {
+		return m, true
 	}
-	return r.scope.Match(filepath.Join(r.dir, filepath.FromSlash(rest)))
+	return p, false
 }
 
 type gitFile struct {
 	path, id, detail string
 	time             time.Time
+	exec             bool
 }
 
 // Scan implements Source.
 func (Git) Scan(ctx context.Context, c *core.Collector) core.Report {
 	rep := core.Report{Source: "git"}
+	warn := func(format string, args ...any) {
+		if ctx.Err() == nil { // a search that ran out of time is reported once
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf(format, args...))
+		}
+	}
 	if _, err := exec.LookPath("git"); err != nil {
-		rep.Warnings = append(rep.Warnings, "git is not installed")
+		warn("git is not installed")
 		return rep
 	}
-	r := repo{ctx: ctx, dir: c.Scope.Existing(), scope: c.Scope}
+	r := repo{ctx: ctx, dir: c.Scope.Existing(), scope: c.Scope, c: c}
 	info, err := r.out("rev-parse", "--is-inside-work-tree", "--show-prefix", "--git-common-dir", "--absolute-git-dir")
 	lines := strings.Split(strings.TrimRight(info, "\r\n"), "\n")
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) && bytes.Contains(ee.Stderr, []byte("dubious ownership")) {
-			rep.Warnings = append(rep.Warnings, "git refuses this repository because another user owns it")
+			warn("git refuses this repository because another user owns it")
 		}
 		return rep
 	}
@@ -105,93 +116,233 @@ func (Git) Scan(ctx context.Context, c *core.Collector) core.Report {
 		return rep
 	}
 	rep.Found = true
-	r.prefix = lines[1]
-	common, gitDir := filepath.FromSlash(lines[2]), filepath.FromSlash(lines[3])
-	if !filepath.IsAbs(common) {
-		common = filepath.Join(r.dir, common)
+	r.top = filepath.Join(r.dir, strings.Repeat(".."+string(filepath.Separator), strings.Count(lines[1], "/")))
+	gitDir := filepath.FromSlash(lines[3])
+	// git before 2.38 does not know safe.bareRepository and would also use a
+	// repository that is ordinary content of another one.
+	if !exists(filepath.Join(r.top, ".git")) {
+		warn("the repository has no .git at %s, so it was not used", r.top)
+		rep.Found = false
+		return rep
+	}
+	if r.common = filepath.FromSlash(lines[2]); !filepath.IsAbs(r.common) {
+		r.common = filepath.Join(r.dir, r.common)
 	}
 	rel, err := filepath.Rel(r.dir, c.Scope.Root)
 	if err != nil {
 		return rep
 	}
-	r.spec = filepath.ToSlash(rel)
-
-	files := r.workTree(c, gitDir)
-	lost, blobs, objects, err := r.lost()
-	files = append(files, lost...)
-	if err != nil {
-		rep.Warnings = append(rep.Warnings, "the search for lost objects did not finish; try --wait 5m")
+	r.spec = ":(literal)" + filepath.ToSlash(rel)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		r.spec = ":(literal,icase)" + filepath.ToSlash(rel)
 	}
-	if len(blobs) > maxBlobs {
-		rep.Warnings = append(rep.Warnings, fmt.Sprintf("only the first %d of %d nameless objects were read", maxBlobs, len(blobs)))
-		blobs = blobs[:maxBlobs]
+
+	// The cheap and valuable finds come first, so that running out of time
+	// costs only the rare ones.
+	files, modules := r.workTree(gitDir)
+	r.read(files, warn)
+	if modules > 0 {
+		warn("%d submodules were not searched; run recoup inside them", modules)
+	}
+	stashes := map[string]bool{}
+	if list, err := r.out("stash", "list", "--format=%H"); err == nil {
+		for _, id := range strings.Fields(list) {
+			stashes[id] = true
+		}
+	}
+	files, err = r.unreachable(slices.Collect(maps.Keys(stashes)), stashes)
+	if err != nil {
+		warn("the stashes could not be read")
+	}
+	r.read(files, warn)
+	if st, err := os.Stat(c.Scope.Root); r.hasHead && (err != nil || !st.IsDir()) {
+		// For one file, or a folder that is gone, old commits matter as well.
+		out, err := r.out(append(slices.Clone(logArgs), "--all", "--max-count="+strconv.Itoa(maxCommits), "--", r.spec)...)
+		if err != nil {
+			warn("the commits could not be read")
+		}
+		r.read(r.parseLog(out, stashes, "commit"), warn)
+	}
+
+	tips, blobs, objects, err := r.dangling()
+	if err != nil {
+		warn("the search for lost objects failed")
 	}
 	rep.Looked = fmt.Sprintf("%d lost objects", objects)
+	files, err = r.unreachable(tips, stashes)
+	if err != nil {
+		warn("the lost commits could not be read")
+	}
+	r.read(files, warn)
+	if len(blobs) > maxBlobs {
+		warn("only the first %d of %d nameless objects were read", maxBlobs, len(blobs))
+		blobs = blobs[:maxBlobs]
+	}
+	err = r.contents(blobs, func(i int, content []byte) {
+		if content == nil || len(content) > maxBlob {
+			return
+		}
+		b := core.Blob{ID: blobs[i], Content: content}
+		if st, err := os.Stat(filepath.Join(r.common, "objects", b.ID[:2], b.ID[2:])); err == nil {
+			b.Time = st.ModTime()
+		}
+		c.AddBlob(b)
+	})
+	if err != nil {
+		warn("some nameless objects could not be read")
+	}
+	return rep
+}
 
+// read fetches the content of files and hands it to the collector.
+func (r repo) read(files []gitFile, warn func(string, ...any)) {
 	uses := map[string][]gitFile{}
-	var ids []string
+	var ids, paths []string
 	for _, f := range files {
 		if uses[f.id] == nil {
 			ids = append(ids, f.id)
 		}
 		uses[f.id] = append(uses[f.id], f)
+		paths = append(paths, f.path)
 	}
-	named := len(ids)
-	ids = append(ids, blobs...)
-	err = r.contents(ids, func(i int, content []byte) {
-		id := ids[i]
-		if i < named {
-			for _, f := range uses[id] {
-				c.AddVersion(core.Version{Path: f.path, Time: f.time, Source: "git", Detail: f.detail, Content: content})
-			}
+	crlf := r.crlf(paths)
+	pointers := 0
+	err := r.contents(ids, func(i int, content []byte) {
+		if content == nil {
+			r.c.TooBig()
 			return
 		}
-		b := core.Blob{ID: id, Content: content}
-		if st, err := os.Stat(filepath.Join(common, "objects", id[:2], id[2:])); err == nil {
-			b.Time = st.ModTime()
+		if real, isPointer := r.lfs(content); isPointer {
+			if real == nil {
+				pointers++
+				return
+			}
+			content = real
 		}
-		if len(content) <= maxBlob {
-			c.AddBlob(b)
+		for _, f := range uses[ids[i]] {
+			b := content
+			if crlf[f.path] && core.IsText(b) && !bytes.Contains(b, []byte("\r")) {
+				b = bytes.ReplaceAll(b, []byte("\n"), []byte("\r\n"))
+			}
+			r.c.AddVersion(core.Version{Path: f.path, Time: f.time, Source: "git", Detail: f.detail, Content: b, Exec: f.exec})
 		}
 	})
 	if err != nil {
-		rep.Warnings = append(rep.Warnings, "some git objects could not be read")
+		warn("some objects could not be read")
 	}
-	return rep
+	if pointers > 0 {
+		warn("%d versions are in Git LFS and not on this machine; git lfs fetch --all may get them", pointers)
+	}
+}
+
+var lfsPointer = regexp.MustCompile(`(?s)^version https://git-lfs\.github\.com/spec/.*\noid sha256:([0-9a-f]{64})\n`)
+
+// lfs returns the file a Git LFS pointer stands for, or nil if only the
+// pointer is here.
+func (r repo) lfs(b []byte) (real []byte, isPointer bool) {
+	if len(b) > 1024 {
+		return nil, false
+	}
+	m := lfsPointer.FindSubmatch(b)
+	if m == nil {
+		return nil, false
+	}
+	oid := string(m[1])
+	real, _ = core.ReadFile(filepath.Join(r.common, "lfs", "objects", oid[:2], oid[2:4], oid))
+	return real, true
+}
+
+// crlf returns the paths that git checks out with Windows line endings. This
+// follows gitattributes(5) without running git's own conversion, which could
+// start a filter program.
+func (r repo) crlf(paths []string) map[string]bool {
+	if len(paths) == 0 {
+		return nil
+	}
+	conf := func(name string) string {
+		v, _ := r.out("config", "--get", name)
+		return strings.ToLower(strings.TrimSpace(v))
+	}
+	auto, eol := conf("core.autocrlf"), conf("core.eol")
+	attrs := map[string]map[string]string{}
+	rels := map[string]string{}
+	var in strings.Builder
+	for _, p := range paths {
+		if rel, err := filepath.Rel(r.dir, p); err == nil {
+			rels[filepath.ToSlash(rel)] = p
+		}
+	}
+	for rel := range rels {
+		attrs[rel] = map[string]string{}
+		in.WriteString(rel + "\x00")
+	}
+	cmd := r.cmd("check-attr", "--stdin", "-z", "text", "eol")
+	cmd.Stdin = strings.NewReader(in.String())
+	b, _ := cmd.Output()
+	f := strings.Split(string(b), "\x00")
+	for i := 0; i+2 < len(f); i += 3 {
+		if attrs[f[i]] != nil {
+			attrs[f[i]][f[i+1]] = f[i+2]
+		}
+	}
+	out := map[string]bool{}
+	for rel, a := range attrs {
+		isTrue := auto == "true" || auto == "yes" || auto == "on" || auto == "1"
+		switch {
+		case a["text"] == "unset" || a["eol"] == "lf":
+		case a["eol"] == "crlf" || isTrue:
+			out[rels[rel]] = true
+		case (a["text"] == "set" || a["text"] == "auto") && auto != "input":
+			out[rels[rel]] = eol == "crlf" || eol != "lf" && runtime.GOOS == "windows"
+		}
+	}
+	return out
 }
 
 // tree is one file as HEAD and the index know it.
-type tree struct{ head, index, stat string }
+type tree struct {
+	head, index, stat string
+	headExec, exec    bool
+}
 
 // workTree compares HEAD, the index and the disk. Git could do that itself,
 // but then it may run filter programs the repository configures.
-func (r repo) workTree(c *core.Collector, gitDir string) []gitFile {
+func (r *repo) workTree(gitDir string) (out []gitFile, modules int) {
 	var short string
 	var when time.Time
 	files := map[string]*tree{}
-	get := func(name string) *tree {
-		p, ok := r.abs(name)
-		if !ok {
-			return nil
-		}
+	get := func(p string) *tree {
 		if files[p] == nil {
 			files[p] = &tree{}
 		}
 		return files[p]
 	}
+	inHead := map[string]bool{}
+	var tracked []string
 	if head, err := r.out("log", "-1", "--format=%h %ct", "HEAD", "--"); err == nil {
+		r.hasHead = true
 		var unix string
 		short, unix, _ = strings.Cut(strings.TrimSpace(head), " ")
 		when = parseUnix(unix)
-		list, _ := r.out("ls-tree", "-r", "-z", "--full-name", "HEAD", "--", r.spec)
+		wantExt := ""
+		if st, err := os.Stat(r.scope.Root); err != nil || !st.IsDir() {
+			wantExt = filepath.Ext(r.scope.Root)
+		}
+		list, _ := r.out("ls-tree", "-r", "-z", "--full-tree", "HEAD")
 		for _, l := range strings.Split(list, "\x00") {
 			meta, name, ok := strings.Cut(l, "\t")
 			f := strings.Fields(meta)
 			if !ok || len(f) != 3 || f[1] != "blob" || f[0] == "120000" {
 				continue
 			}
-			if t := get(name); t != nil {
-				t.head = f[2]
+			p, in := r.abs(name)
+			if in {
+				t := get(p)
+				t.head, t.headExec = f[2], f[0] == "100755"
+				inHead[core.Key(p)] = true
+			}
+			if len(tracked) < maxTracked && (in || wantExt != "" && filepath.Ext(p) == wantExt) {
+				tracked = append(tracked, p)
 			}
 		}
 	}
@@ -214,41 +365,58 @@ func (r repo) workTree(c *core.Collector, gitDir string) []gitFile {
 		last = nil
 		meta, name, ok := strings.Cut(entry, "\t")
 		f := strings.Fields(meta)
+		if ok && len(f) == 3 && f[0] == "160000" {
+			modules++
+		}
 		if !ok || len(f) != 3 || f[0] == "160000" || f[0] == "120000" {
 			continue
 		}
-		if t := get(name); t != nil {
-			t.index, last = f[1], t
+		if p, ok := r.abs(name); ok {
+			t := get(p)
+			t.index, t.exec, last = f[1], f[0] == "100755", t
 		}
 	}
 
-	inHead := map[string]bool{}
-	var tracked []string
 	var check []string
-	var out []gitFile
 	for p, t := range files {
 		if t.head != "" {
-			inHead[core.Key(p)] = true
-			if len(tracked) < maxTracked {
-				tracked = append(tracked, p)
-			}
 			check = append(check, p)
 		}
 		if t.index != "" && t.index != t.head {
-			out = append(out, gitFile{p, t.index, "staged", written})
+			// The index remembers when the staged file was last changed. Its own
+			// time would make old content look new after any later git add.
+			mtime, _ := t.seen()
+			out = append(out, gitFile{p, t.index, "staged", mtime, t.exec})
 		}
 	}
-	c.SetRepo(tracked, inHead, when, r.ignored)
+	r.c.SetRepo(tracked, inHead, when, r.ignored)
 
 	var mu sync.Mutex
 	each(r.ctx, check, func(p string) {
 		if t := files[p]; !unchanged(p, *t, written) {
 			mu.Lock()
-			out = append(out, gitFile{p, t.head, "last commit " + short, when})
+			out = append(out, gitFile{p, t.head, "last commit " + short, when, t.headExec})
 			mu.Unlock()
 		}
 	})
-	return out
+	return out, modules
+}
+
+// seen returns what the index remembers about the file on disk.
+func (t tree) seen() (mtime time.Time, size int64) {
+	var sec, nsec int64
+	for _, l := range strings.Split(t.stat, "\n") {
+		if v, ok := strings.CutPrefix(l, "  mtime: "); ok {
+			_, _ = fmt.Sscanf(v, "%d:%d", &sec, &nsec)
+		}
+		if v, ok := strings.CutPrefix(l, "  size: "); ok {
+			_, _ = fmt.Sscanf(v, "%d", &size)
+		}
+	}
+	if sec == 0 {
+		return time.Time{}, size
+	}
+	return time.Unix(sec, nsec), size
 }
 
 // unchanged reports whether the file on disk still is what HEAD contains.
@@ -260,17 +428,9 @@ func unchanged(p string, t tree, indexWritten time.Time) bool {
 	if t.index == t.head {
 		// The same shortcut git uses: size and time are as they were when the
 		// index was written, and the file is not younger than the index.
-		var sec, nsec, size int64
-		for _, l := range strings.Split(t.stat, "\n") {
-			if v, ok := strings.CutPrefix(l, "  mtime: "); ok {
-				_, _ = fmt.Sscanf(v, "%d:%d", &sec, &nsec)
-			}
-			if v, ok := strings.CutPrefix(l, "  size: "); ok {
-				_, _ = fmt.Sscanf(v, "%d", &size)
-			}
-		}
-		if st.ModTime().Unix() == sec && (nsec == 0 || int64(st.ModTime().Nanosecond()) == nsec) &&
-			st.Size() == size && size > 0 && st.ModTime().Before(indexWritten) {
+		mtime, size := t.seen()
+		if now := st.ModTime(); now.Unix() == mtime.Unix() && (mtime.Nanosecond() == 0 || now.Nanosecond() == mtime.Nanosecond()) &&
+			st.Size() == size && size > 0 && now.Before(indexWritten) {
 			return true
 		}
 	}
@@ -289,25 +449,38 @@ func blobID(b []byte, hexLen int) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func (r repo) ignored(p string) bool {
-	rel, err := filepath.Rel(r.dir, p)
-	if err != nil {
-		return false
+// ignored returns those of the paths that git ignores.
+func (r repo) ignored(paths []string) map[string]bool {
+	rels := map[string]string{}
+	var in strings.Builder
+	for _, p := range paths {
+		if rel, err := filepath.Rel(r.dir, p); err == nil {
+			rels[filepath.ToSlash(rel)] = p
+			in.WriteString(filepath.ToSlash(rel) + "\x00")
+		}
 	}
-	// check-ignore does not accept --literal-pathspecs.
-	return r.run(nil, "check-ignore", "-q", "--no-index", "--", filepath.ToSlash(rel)).Run() == nil
+	cmd := r.cmd("check-ignore", "--stdin", "-z", "--no-index")
+	cmd.Stdin = strings.NewReader(in.String())
+	b, err := cmd.Output()
+	var ee *exec.ExitError
+	if err != nil && (!errors.As(err, &ee) || ee.ExitCode() != 1) { // 1 means none
+		return nil
+	}
+	out := map[string]bool{}
+	for _, rel := range strings.Split(string(b), "\x00") {
+		if p, ok := rels[rel]; ok {
+			out[p] = true
+		}
+	}
+	return out
 }
 
-// lost finds commits that no branch or tag reaches, including stashes, and
-// blobs that nothing refers to.
-func (r repo) lost() (files []gitFile, blobs []string, objects int, err error) {
-	var tips []string
+// dangling finds commits and blobs that nothing refers to.
+func (r repo) dangling() (commits, blobs []string, objects int, err error) {
 	fsck, err := r.out("fsck", "--no-reflogs", "--dangling", "--no-progress", "--connectivity-only")
-	if r.ctx.Err() == nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			err = nil // fsck also exits non-zero for harmless findings
-		}
+	var ee *exec.ExitError
+	if r.ctx.Err() == nil && errors.As(err, &ee) {
+		err = nil // fsck also exits non-zero for harmless findings
 	}
 	for _, l := range strings.Split(fsck, "\n") {
 		f := strings.Fields(l)
@@ -317,31 +490,35 @@ func (r repo) lost() (files []gitFile, blobs []string, objects int, err error) {
 		objects++
 		switch f[1] {
 		case "commit":
-			tips = append(tips, f[2])
+			commits = append(commits, f[2])
 		case "blob":
 			blobs = append(blobs, f[2])
 		}
 	}
-	stashes := map[string]bool{}
-	if list, e := r.out("stash", "list", "--format=%H"); e == nil {
-		for _, id := range strings.Fields(list) {
-			stashes[id] = true
-			tips = append(tips, id)
-		}
-	}
+	return commits, blobs, objects, err
+}
+
+var logArgs = []string{"log", "--raw", "--no-abbrev", "--no-renames", "-m", "-z", "--root",
+	"--no-ext-diff", "--no-textconv", "--no-show-signature", "--full-history", "--format=%x01%H %ct %s%x00"}
+
+// unreachable lists the files in commits that no branch or tag leads to.
+func (r repo) unreachable(tips []string, stashes map[string]bool) ([]gitFile, error) {
 	if len(tips) == 0 {
-		return files, blobs, objects, err
+		return nil, nil
 	}
-	cmd := r.cmd("log", "--stdin", "--raw", "--no-abbrev", "--no-renames", "-m", "-z", "--root",
-		"--no-ext-diff", "--no-show-signature", "--full-history", "--format=%x01%H %ct %s%x00")
-	in := strings.Join(tips, "\n") + "\n--not\n--branches\n--tags\n--remotes\nHEAD\n--\n" + r.spec + "\n"
-	cmd.Stdin = strings.NewReader(in)
-	b, e := cmd.Output()
-	if e != nil && err == nil {
-		err = e
+	args := append(slices.Clone(logArgs), "--stdin", "--not", "--branches", "--tags", "--remotes")
+	if r.hasHead {
+		args = append(args, "HEAD")
 	}
+	cmd := r.cmd(append(args, "--", r.spec)...)
+	cmd.Stdin = strings.NewReader(strings.Join(tips, "\n") + "\n")
+	b, err := cmd.Output()
+	return r.parseLog(string(b), stashes, "lost commit"), err
+}
+
+func (r repo) parseLog(out string, stashes map[string]bool, kind string) (files []gitFile) {
 	var cur gitFile
-	toks := strings.Split(string(b), "\x00")
+	toks := strings.Split(out, "\x00")
 	for i := 0; i < len(toks); i++ {
 		t := strings.TrimLeft(toks[i], "\n")
 		if h, ok := strings.CutPrefix(t, "\x01"); ok {
@@ -354,7 +531,7 @@ func (r repo) lost() (files []gitFile, blobs []string, objects int, err error) {
 			case strings.HasPrefix(subject, "WIP on ") || strings.HasPrefix(subject, "On ") || strings.HasPrefix(subject, "index on ") || strings.HasPrefix(subject, "untracked files on "):
 				cur.detail = "stash " + id[:7]
 			default:
-				cur.detail = "lost commit " + id[:7]
+				cur.detail = kind + " " + id[:7]
 			}
 			continue
 		}
@@ -368,14 +545,15 @@ func (r repo) lost() (files []gitFile, blobs []string, objects int, err error) {
 		}
 		if p, ok := r.abs(toks[i]); ok {
 			g := cur
-			g.path, g.id = p, f[3]
+			g.path, g.id, g.exec = p, f[3], f[1] == "100755"
 			files = append(files, g)
 		}
 	}
-	return files, blobs, objects, err
+	return files
 }
 
-// contents reads objects through one git process.
+// contents reads objects through one git process. An object that is too big
+// is passed on as nil.
 func (r repo) contents(ids []string, fn func(int, []byte)) error {
 	if len(ids) == 0 {
 		return nil
@@ -408,7 +586,9 @@ func (r repo) contents(ids []string, fn func(int, []byte)) error {
 			break
 		}
 		if size > core.MaxFile {
-			_, err = io.CopyN(io.Discard, br, size+1)
+			if _, err = io.CopyN(io.Discard, br, size+1); err == nil {
+				fn(i, nil)
+			}
 		} else {
 			buf := make([]byte, size+1)
 			if _, err = io.ReadFull(br, buf); err == nil {

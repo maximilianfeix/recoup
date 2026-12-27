@@ -2,6 +2,8 @@ package core
 
 import (
 	"bytes"
+	"context"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -22,107 +24,137 @@ type Patch struct {
 	Hunks      []Hunk
 	Old, New   string
 	ReplaceAll bool
+	MoveTo     string // the file's new path, if the edit also renamed it
 }
 
 // Replay turns patches into versions. A patch is applied forwards to the
 // version before it, or backwards to the version after it, and every result
 // becomes a starting point for the next patch. A patch only applies where all
-// of its lines match, so a wrong starting point is refused, not blended in.
+// of its lines match, so most wrong starting points are refused. A change that
+// nobody logged, on lines no patch touches, cannot be noticed: that is why the
+// results are called rebuilt and not exact.
 //
 // It returns the new versions and how many patches found no starting point.
-func Replay(known []Version, patches []Patch) ([]Version, int) {
-	known = append([]Version(nil), known...)
-	patches = append([]Patch(nil), patches...)
-	sort.SliceStable(patches, func(i, j int) bool { return patches[i].Time.Before(patches[j].Time) })
-	var out []Version
-	done := make([]bool, len(patches))
-	add := func(p Patch, t time.Time, detail string, content []byte) {
-		v := Version{Path: p.Path, Time: t, Source: p.Source, Detail: detail, Confidence: Rebuilt, Content: content}
-		known = append(known, v)
-		out = append(out, v)
-	}
-	forward := func(i int) bool {
-		p := patches[i]
-		base, res := closest(known, patches, done, i, true)
-		if base == nil {
-			return false
+func Replay(ctx context.Context, versions []Version, patches []Patch) ([]Version, int) {
+	r := replay{ctx: ctx}
+	for _, v := range versions {
+		if !v.Time.IsZero() {
+			r.known = append(r.known, v)
 		}
-		add(p, p.Time.Add(-time.Millisecond), "before an edit", base)
-		add(p, p.Time, "after an edit", res)
-		return true
 	}
-	backward := func(i int) bool {
-		p := patches[i]
-		base, res := closest(known, patches, done, i, false)
-		if base == nil {
-			return false
-		}
-		add(p, p.Time.Add(-time.Millisecond), "before an edit", res)
-		add(p, p.Time, "after an edit", base)
-		return true
-	}
-	for progress := true; progress; {
+	sort.SliceStable(r.known, func(i, j int) bool { return r.known[i].Time.Before(r.known[j].Time) })
+	r.patches = append(r.patches, patches...)
+	sort.SliceStable(r.patches, func(i, j int) bool { return r.patches[i].Time.Before(r.patches[j].Time) })
+	r.done = make([]bool, len(patches))
+	for progress := true; progress && ctx.Err() == nil; {
 		progress = false
-		for i := range patches {
-			if !done[i] && forward(i) {
-				done[i], progress = true, true
-			}
+		for i := range r.patches {
+			progress = !r.done[i] && r.step(i, true) || progress
 		}
-		for i := len(patches) - 1; i >= 0; i-- {
-			if !done[i] && backward(i) {
-				done[i], progress = true, true
-			}
+		for i := len(r.patches) - 1; i >= 0; i-- {
+			progress = !r.done[i] && r.step(i, false) || progress
 		}
 	}
 	left := 0
-	for _, d := range done {
+	for _, d := range r.done {
 		if !d {
 			left++
 		}
 	}
-	return out, left
+	return r.out, left
+}
+
+type replay struct {
+	ctx     context.Context
+	known   []Version // sorted by time
+	patches []Patch   // sorted by time
+	done    []bool
+	out     []Version
 }
 
 // skew allows for a tool that logs an edit a moment after another tool saw it.
 const skew = 2 * time.Second
 
-// closest finds the known version nearest in time to which patch i applies.
-// Going forwards it considers versions up to the edit, going backwards later
-// ones. A version is refused if an edit between it and patch i is still
-// unresolved: using it would produce a file that never existed.
-func closest(known []Version, patches []Patch, done []bool, i int, forward bool) (base, res []byte) {
-	p := patches[i]
-	var best time.Duration
-	for _, v := range known {
-		d := p.Time.Sub(v.Time)
-		if !forward {
-			d = -d
-		}
-		if v.Time.IsZero() || forward && d < 0 || !forward && d < -skew {
-			continue
-		}
-		d = max(d, 0)
-		if base != nil && d >= best || gap(patches, done, i, v.Time, forward) {
-			continue
-		}
-		if r, ok := p.Apply(v.Content, forward); ok {
-			base, res, best = v.Content, r, d
-		}
+// maxTries bounds how many versions one patch is tried on. The right one is
+// next to it unless another tool saved many copies in between.
+const maxTries = 100
+
+func (r *replay) step(i int, forward bool) bool {
+	p := r.patches[i]
+	base, res, ok := r.closest(i, forward)
+	if !ok {
+		return false
 	}
-	return base, res
+	before, after := base, res
+	if !forward {
+		before, after = res, base
+	}
+	r.add(p, p.Path, p.Time.Add(-time.Millisecond), "before an edit", before)
+	if p.MoveTo != "" {
+		r.add(p, p.MoveTo, p.Time, "after an edit", after)
+	} else {
+		r.add(p, p.Path, p.Time, "after an edit", after)
+	}
+	r.done[i] = true
+	return true
 }
 
-func gap(patches []Patch, done []bool, i int, t time.Time, forward bool) bool {
+func (r *replay) add(p Patch, path string, t time.Time, detail string, content []byte) {
+	v := Version{Path: path, Time: t, Source: p.Source, Detail: detail, Confidence: Rebuilt, Content: content}
+	r.out = append(r.out, v)
+	at := sort.Search(len(r.known), func(k int) bool { return r.known[k].Time.After(t) })
+	r.known = slices.Insert(r.known, at, v)
+}
+
+// closest finds the known version nearest in time to which patch i applies.
+// Going forwards it considers versions up to the edit, going backwards later
+// ones. It never looks past an edit that is still unresolved: that would
+// produce a file that never existed.
+func (r *replay) closest(i int, forward bool) (base, res []byte, ok bool) {
+	p := r.patches[i]
+	after := sort.Search(len(r.known), func(k int) bool { return r.known[k].Time.After(p.Time) })
+	down, up := after-1, after
+	for tries := 0; tries < maxTries && r.ctx.Err() == nil; tries++ {
+		canDown := down >= 0
+		if canDown {
+			t := r.known[down].Time
+			if forward {
+				canDown = !r.gap(i, t, true)
+			} else {
+				canDown = !t.Before(p.Time.Add(-skew))
+			}
+		}
+		canUp := !forward && up < len(r.known) && !r.gap(i, r.known[up].Time, false)
+		var v Version
+		switch {
+		case canDown && (!canUp || p.Time.Sub(r.known[down].Time) <= r.known[up].Time.Sub(p.Time)):
+			v = r.known[down]
+			down--
+		case canUp:
+			v = r.known[up]
+			up++
+		default:
+			return nil, nil, false
+		}
+		if out, ok := p.Apply(v.Content, forward); ok {
+			return v.Content, out, true
+		}
+	}
+	return nil, nil, false
+}
+
+// gap reports an unresolved edit between patch i and time t.
+func (r *replay) gap(i int, t time.Time, forward bool) bool {
 	if forward {
-		for j := i - 1; j >= 0 && patches[j].Time.After(t); j-- {
-			if !done[j] {
+		for j := i - 1; j >= 0 && r.patches[j].Time.After(t); j-- {
+			if !r.done[j] {
 				return true
 			}
 		}
 		return false
 	}
-	for j := i + 1; j < len(patches) && !patches[j].Time.After(t); j++ {
-		if !done[j] {
+	for j := i + 1; j < len(r.patches) && !r.patches[j].Time.After(t); j++ {
+		if !r.done[j] {
 			return true
 		}
 	}
@@ -131,39 +163,64 @@ func gap(patches []Patch, done []bool, i int, t time.Time, forward bool) bool {
 
 // Apply runs the patch on content, or undoes it if forward is false.
 func (p Patch) Apply(content []byte, forward bool) ([]byte, bool) {
+	// The hunks are the stricter description. If they do not fit, this is not
+	// the file that was edited, even if the replaced text occurs in it.
 	if len(p.Hunks) > 0 {
-		if r, ok := applyHunks(content, p.Hunks, forward); ok {
-			return r, true
-		}
+		return applyHunks(content, p.Hunks, forward)
+	}
+	if p.Old == p.New {
+		return content, p.MoveTo != "" // renamed without an edit
 	}
 	from, to := p.Old, p.New
 	if !forward {
 		from, to = to, from
 	}
-	if strings.TrimSpace(from) == "" || p.Old == p.New {
+	// Undoing "replace all" is only safe if nothing else already read like New,
+	// which cannot be known.
+	if strings.TrimSpace(from) == "" || p.ReplaceAll && !forward {
 		return nil, false
 	}
 	n := bytes.Count(content, []byte(from))
-	if n == 0 || n > 1 && !p.ReplaceAll {
-		return nil, false
+	if n == 0 && bytes.Contains(content, []byte("\r\n")) && !strings.Contains(from, "\r") {
+		from, to = strings.ReplaceAll(from, "\n", "\r\n"), strings.ReplaceAll(to, "\n", "\r\n")
+		n = bytes.Count(content, []byte(from))
 	}
-	// Undoing "replace all" is only safe if nothing else already read like New,
-	// which cannot be known.
-	if p.ReplaceAll && !forward {
+	if n == 0 || n > 1 && !p.ReplaceAll {
 		return nil, false
 	}
 	return bytes.ReplaceAll(content, []byte(from), []byte(to)), true
 }
 
-func applyHunks(content []byte, hunks []Hunk, forward bool) ([]byte, bool) {
-	eol := "\n"
-	if bytes.Contains(content, []byte("\r\n")) {
-		eol = "\r\n"
+// line is a line of text and the way it ends. An added line has no ending of
+// its own and gets the one most lines of the file have.
+type line struct{ text, eol string }
+
+func splitLines(b []byte) (out []line, eol string) {
+	crlf := 0
+	for len(b) > 0 {
+		var l line
+		if i := bytes.IndexByte(b, '\n'); i < 0 {
+			l.text, b = string(b), nil
+		} else {
+			l.text, l.eol, b = string(b[:i]), "\n", b[i+1:]
+			if strings.HasSuffix(l.text, "\r") {
+				l.text, l.eol = l.text[:len(l.text)-1], "\r\n"
+				crlf++
+			}
+		}
+		out = append(out, l)
 	}
-	src := Lines(content)
+	if crlf*2 > len(out) {
+		return out, "\r\n"
+	}
+	return out, "\n"
+}
+
+func applyHunks(content []byte, hunks []Hunk, forward bool) ([]byte, bool) {
+	src, eol := splitLines(content)
 	endNL := len(content) == 0 || content[len(content)-1] == '\n'
 	var keepOpen, dropOpen bool // which side ends without a newline
-	var out []string
+	var out []line
 	pos := 0
 	for _, h := range hunks {
 		start, drop, keep := h.OldStart, byte('-'), byte('+')
@@ -173,7 +230,7 @@ func applyHunks(content []byte, hunks []Hunk, forward bool) ([]byte, bool) {
 		// A hunk that removes nothing names the line before it.
 		touches := false
 		for _, l := range h.Lines {
-			if l != "" && (l[0] == ' ' || l[0] == drop) {
+			if l == "" || l[0] == ' ' || l[0] == drop {
 				touches = true
 				break
 			}
@@ -196,7 +253,7 @@ func applyHunks(content []byte, hunks []Hunk, forward bool) ([]byte, bool) {
 			}
 			switch l[0] {
 			case ' ', drop:
-				if pos >= len(src) || src[pos] != strings.TrimSuffix(l[1:], "\r") {
+				if pos >= len(src) || src[pos].text != strings.TrimSuffix(l[1:], "\r") {
 					return nil, false
 				}
 				if l[0] == ' ' {
@@ -204,7 +261,7 @@ func applyHunks(content []byte, hunks []Hunk, forward bool) ([]byte, bool) {
 				}
 				pos++
 			case keep:
-				out = append(out, strings.TrimSuffix(l[1:], "\r"))
+				out = append(out, line{text: strings.TrimSuffix(l[1:], "\r")})
 			case '\\': // "\ No newline at end of file" belongs to the line above
 				if i > 0 && h.Lines[i-1] != "" {
 					switch h.Lines[i-1][0] {
@@ -220,14 +277,18 @@ func applyHunks(content []byte, hunks []Hunk, forward bool) ([]byte, bool) {
 		}
 	}
 	out = append(out, src[pos:]...)
-	if len(out) == 0 {
-		return []byte{}, true
+	var b bytes.Buffer
+	for i, l := range out {
+		b.WriteString(l.text)
+		if i == len(out)-1 && (keepOpen || !endNL && !dropOpen) {
+			break
+		}
+		if l.eol == "" {
+			l.eol = eol
+		}
+		b.WriteString(l.eol)
 	}
-	s := strings.Join(out, eol)
-	if endNL && !keepOpen || dropOpen && !keepOpen {
-		s += eol
-	}
-	return []byte(s), true
+	return append([]byte{}, b.Bytes()...), true
 }
 
 // ParseUnified reads the hunks of a unified diff and ignores file headers.

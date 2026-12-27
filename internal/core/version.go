@@ -48,6 +48,7 @@ type Version struct {
 	// Planted is set for content that comes from the project folder itself.
 	// Whoever made the project controls it, so it never wins over other finds.
 	Planted bool
+	Exec    bool // the file was executable
 }
 
 // Blob is content whose file name is unknown.
@@ -77,7 +78,7 @@ type Collector struct {
 	tracked  []string
 	inHead   map[string]bool
 	headTime time.Time
-	ignored  func(string) bool
+	ignored  func([]string) map[string]bool
 	tooBig   int
 	bytes    int
 	full     bool
@@ -129,10 +130,17 @@ func (c *Collector) AddVersion(v Version) {
 // AddPatch records an edit that has no full content of its own.
 func (c *Collector) AddPatch(p Patch) {
 	path, ok := c.Scope.Match(p.Path)
-	if !ok || Forbidden(path) {
+	if ok {
+		p.Path = path
+	}
+	if p.MoveTo != "" {
+		if to, in := c.Scope.Match(p.MoveTo); in {
+			p.MoveTo, ok = to, true
+		}
+	}
+	if !ok || Forbidden(p.Path) || Forbidden(p.MoveTo) {
 		return
 	}
-	p.Path = path
 	c.mu.Lock()
 	c.patches = append(c.patches, p)
 	c.mu.Unlock()
@@ -148,8 +156,17 @@ func (c *Collector) AddBlob(b Blob) {
 	}
 }
 
-// SetRepo records what the last commit contains. ignored may be nil.
-func (c *Collector) SetRepo(tracked []string, inHead map[string]bool, headTime time.Time, ignored func(string) bool) {
+// TooBig counts a version that was left out because of its size.
+func (c *Collector) TooBig() {
+	c.mu.Lock()
+	c.tooBig++
+	c.mu.Unlock()
+}
+
+// SetRepo records what the last commit contains. tracked may name files
+// outside the scope: they compete for nameless blobs. ignored returns which of
+// some paths git ignores, or nil if it cannot tell.
+func (c *Collector) SetRepo(tracked []string, inHead map[string]bool, headTime time.Time, ignored func([]string) map[string]bool) {
 	c.mu.Lock()
 	c.tracked, c.inHead, c.headTime, c.ignored = tracked, inHead, headTime, ignored
 	c.mu.Unlock()
@@ -164,6 +181,7 @@ type Entry struct {
 	Sightings  []Sighting
 	OnDisk     bool // identical to the file as it is now
 	Planted    bool // only found inside the project folder, see Version.Planted
+	Exec       bool
 }
 
 // SHA returns the content's SHA-256 in hex.
@@ -178,8 +196,19 @@ type History struct {
 	Exists  bool
 	Entries []Entry
 	// Settled is set for a missing file that was probably removed on purpose:
-	// it was last seen before the last commit, which does not contain it.
+	// it was last seen before the last commit, which does not contain it, or an
+	// agent renamed it.
 	Settled bool
+}
+
+// Other reports whether any version differs from the file on disk.
+func (h History) Other() bool {
+	for _, e := range h.Entries {
+		if !e.OnDisk {
+			return true
+		}
+	}
+	return false
 }
 
 // Best returns the entry that a plain restore should use. Guesses are never
@@ -234,27 +263,62 @@ func (c *Collector) Build(ctx context.Context, before time.Time) Result {
 		}
 		byPath[k] = append(byPath[k], v)
 	}
-	patches := map[string][]Patch{}
-	for _, p := range c.patches {
-		k := Key(p.Path)
-		if name[k] == "" {
-			name[k] = p.Path
+	// A rename joins the history of two files, so their edits belong together.
+	group := map[string]string{}
+	var find func(string) string
+	find = func(k string) string {
+		if up, ok := group[k]; ok && up != k {
+			return find(up)
 		}
-		patches[k] = append(patches[k], p)
+		return k
+	}
+	see := func(p string) string {
+		k := Key(p)
+		if name[k] == "" {
+			name[k] = p
+		}
+		return k
+	}
+	moved := map[string]time.Time{}
+	for _, p := range c.patches {
+		k := see(p.Path)
+		if p.MoveTo != "" {
+			if a, b := find(k), find(see(p.MoveTo)); a != b {
+				group[a] = b
+			}
+			if p.Time.After(moved[k]) {
+				moved[k] = p.Time
+			}
+		}
 	}
 	disk := map[string][]byte{}
 	exists := map[string]bool{}
 	for k, p := range name {
 		disk[k], exists[k] = readDisk(p)
 	}
-	for k, ps := range patches {
-		known := byPath[k]
-		if exists[k] && disk[k] != nil {
-			st, _ := os.Stat(name[k])
-			known = append(known, Version{Time: st.ModTime(), Content: disk[k]})
+	patches := map[string][]Patch{}
+	for _, p := range c.patches {
+		g := find(Key(p.Path))
+		patches[g] = append(patches[g], p)
+	}
+	known := map[string][]Version{}
+	for k := range name {
+		g := find(k)
+		if patches[g] == nil {
+			continue
 		}
-		rebuilt, left := Replay(known, ps)
-		byPath[k] = append(byPath[k], rebuilt...)
+		known[g] = append(known[g], byPath[k]...)
+		if exists[k] && disk[k] != nil {
+			if st, err := os.Stat(name[k]); err == nil {
+				known[g] = append(known[g], Version{Time: st.ModTime(), Content: disk[k]})
+			}
+		}
+	}
+	for g, ps := range patches {
+		rebuilt, left := Replay(ctx, known[g], ps)
+		for _, v := range rebuilt {
+			byPath[Key(v.Path)] = append(byPath[Key(v.Path)], v)
+		}
 		res.Unapplied += left
 	}
 	named, unnamed := c.nameBlobs(ctx, byPath, name, disk)
@@ -263,16 +327,38 @@ func (c *Collector) Build(ctx context.Context, before time.Time) Result {
 	}
 	res.Unnamed = unnamed
 
+	var doubtful []string
 	for k, vs := range byPath {
+		if _, ok := c.Scope.Match(name[k]); !ok {
+			continue // only seen because something was renamed or compared
+		}
 		h := History{Path: name[k], Exists: exists[k]}
 		h.Entries = merge(vs, disk[k], exists[k], before)
 		if len(h.Entries) == 0 {
 			continue
 		}
-		if !h.Exists && !c.headTime.IsZero() && !c.inHead[k] && h.Entries[0].Time.Before(c.headTime) {
-			h.Settled = c.ignored == nil || !c.ignored(h.Path)
+		if !h.Exists {
+			last := h.Entries[0].Time
+			if t, ok := moved[k]; ok && !last.After(t) {
+				h.Settled = true
+			} else if !c.headTime.IsZero() && !c.inHead[k] && last.Before(c.headTime) {
+				doubtful = append(doubtful, h.Path)
+			}
 		}
 		res.Histories = append(res.Histories, h)
+	}
+	if len(doubtful) > 0 && c.ignored != nil {
+		// An ignored file is in no commit, so its absence there means nothing.
+		if ignored := c.ignored(doubtful); ignored != nil {
+			settled := map[string]bool{}
+			for _, p := range doubtful {
+				settled[p] = !ignored[p]
+			}
+			for i := range res.Histories {
+				h := &res.Histories[i]
+				h.Settled = h.Settled || settled[h.Path]
+			}
+		}
 	}
 	sort.Slice(res.Histories, func(i, j int) bool {
 		a, b := res.Histories[i], res.Histories[j]
@@ -343,6 +429,7 @@ func merge(vs []Version, disk []byte, exists bool, before time.Time) []Entry {
 			g.Time = v.Time
 		}
 		g.Planted = g.Planted && v.Planted
+		g.Exec = g.Exec || v.Exec
 		g.Sightings = append(g.Sightings, Sighting{v.Source, v.Detail, v.Time})
 	}
 	var out []Entry

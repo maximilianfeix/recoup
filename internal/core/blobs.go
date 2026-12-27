@@ -110,6 +110,9 @@ func (c *Collector) nameBlobs(ctx context.Context, byPath map[string][]Version, 
 			rest = append(rest, b)
 			continue
 		}
+		if _, ok := c.Scope.Match(name[bestKey]); !ok {
+			continue // it was another file, which nobody asked about
+		}
 		out[bestKey] = append(out[bestKey], Version{
 			Path: name[bestKey], Time: b.Time, Source: "git", Confidence: Guess, Content: b.Content,
 			Detail: fmt.Sprintf("nameless object %.8s, %d%% of its lines match", b.ID, int(share*100)),

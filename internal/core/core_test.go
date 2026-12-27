@@ -111,7 +111,7 @@ func TestReplayBothDirections(t *testing.T) {
 		patches = append(patches, Patch{Path: "f", Time: at(i * 10), Source: "s", Hunks: h})
 	}
 	for k := range states {
-		out, left := Replay([]Version{{Time: at(k*10 + 5), Content: []byte(states[k])}}, patches)
+		out, left := Replay(context.Background(), []Version{{Time: at(k*10 + 5), Content: []byte(states[k])}}, patches)
 		if left != 0 {
 			t.Fatalf("from state %d: %d patches left", k, left)
 		}
@@ -271,7 +271,7 @@ func TestReplayNeverInventsStates(t *testing.T) {
 			drop := r.Intn(len(patches)) // one edit is unreadable: keep it, but make it useless
 			patches[drop].Hunks = []Hunk{{OldStart: 1, NewStart: 1, Lines: []string{"-never there", "+x"}}}
 		}
-		out, _ := Replay([]Version{{Time: at(k*10 + 5), Content: []byte(states[k])}}, patches)
+		out, _ := Replay(context.Background(), []Version{{Time: at(k*10 + 5), Content: []byte(states[k])}}, patches)
 		for _, v := range out {
 			if !existed[string(v.Content)] {
 				t.Fatalf("round %d: invented %q\nstates %q", round, v.Content, states)

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -97,10 +98,16 @@ func modTime(p string) time.Time {
 	return st.ModTime()
 }
 
+// ownBackup matches what restore --overwrite leaves behind.
+var ownBackup = regexp.MustCompile(`^(.+)\.before-recoup(-\d+)?$`)
+
 // copyOf returns the file that p is a backup of, judging by its name.
 func copyOf(p string) (string, bool) {
 	dir, base := filepath.Split(p)
-	for _, suffix := range []string{"~", ".orig", ".bak", ".before-recoup"} {
+	if m := ownBackup.FindStringSubmatch(base); m != nil {
+		return dir + m[1], true
+	}
+	for _, suffix := range []string{"~", ".orig", ".bak"} {
 		if name, ok := strings.CutSuffix(base, suffix); ok && name != "" {
 			return dir + name, true
 		}
@@ -167,7 +174,8 @@ func sourceMap(c *core.Collector, root, p string) {
 func mapSource(root, dir, sourceRoot, src string) (string, bool) {
 	if i := strings.Index(src, "://"); i > 0 {
 		if strings.HasPrefix(src, "file://") {
-			return uriPath(src)
+			p, _, ok := uriPath(src)
+			return p, ok
 		}
 		_, rest, ok := strings.Cut(src[i+3:], "/")
 		if !ok {

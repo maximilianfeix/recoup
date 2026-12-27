@@ -132,8 +132,15 @@ func codexLog(ctx context.Context, c *core.Collector, p string, old *oldest) (od
 			return
 		}
 		for path, ch := range set {
-			if !filepath.IsAbs(path) && cwd != "" {
-				path = filepath.Join(cwd, path)
+			abs := func(p string) string {
+				if !filepath.IsAbs(core.CleanPath(p)) && cwd != "" {
+					return filepath.Join(cwd, p)
+				}
+				return p
+			}
+			path = abs(path)
+			if ch.MovePath != nil && *ch.MovePath != "" {
+				*ch.MovePath = abs(*ch.MovePath)
 			}
 			if !codexFile(c, path, ch, l.Timestamp) {
 				odd++
@@ -159,11 +166,15 @@ func codexFile(c *core.Collector, path string, ch codexChange, t time.Time) bool
 		v.Time, v.Detail, v.Content = t.Add(-time.Millisecond), "deleted by the agent", []byte(*ch.Content)
 		c.AddVersion(v)
 	case "update":
-		hunks, ok := core.ParseUnified(ch.Diff)
-		if !ok {
-			return ch.Diff == "" && ch.MovePath != nil // renamed without an edit
+		p := core.Patch{Path: path, Time: t, Source: "Codex"}
+		if ch.MovePath != nil {
+			p.MoveTo = *ch.MovePath
 		}
-		c.AddPatch(core.Patch{Path: path, Time: t, Source: "Codex", Hunks: hunks})
+		var ok bool
+		if p.Hunks, ok = core.ParseUnified(ch.Diff); !ok && (ch.Diff != "" || p.MoveTo == "") {
+			return false
+		}
+		c.AddPatch(p)
 	default:
 		return false
 	}

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -96,7 +97,7 @@ func historyFolder(c *core.Collector, name, index string, old *oldest) bool {
 	if json.Unmarshal(b, &h) != nil || h.Version != 1 || h.Resource == "" {
 		return false
 	}
-	path, ok := uriPath(h.Resource)
+	path, host, ok := uriPath(h.Resource)
 	if ok {
 		_, ok = c.Scope.Match(path)
 	}
@@ -108,7 +109,9 @@ func historyFolder(c *core.Collector, name, index string, old *oldest) bool {
 		}
 		p := filepath.Join(filepath.Dir(index), e.ID)
 		if content, ok := readFile(p); ok {
-			c.AddVersion(core.Version{Path: path, Time: t, Source: name, Detail: "local history", Content: content})
+			c.AddVersion(core.Version{Path: path, Time: t, Source: name, Detail: "local history" + host, Content: content})
+		} else if st, err := os.Stat(p); err == nil && st.Size() > core.MaxFile {
+			c.TooBig()
 		}
 	}
 	return true
@@ -126,7 +129,7 @@ func unsaved(c *core.Collector, name, p string) {
 		return
 	}
 	uri, _, _ := bytes.Cut(head, []byte(" "))
-	path, ok := uriPath(string(uri))
+	path, host, ok := uriPath(string(uri))
 	if !ok {
 		return
 	}
@@ -134,20 +137,31 @@ func unsaved(c *core.Collector, name, p string) {
 	if err != nil {
 		return
 	}
-	c.AddVersion(core.Version{Path: path, Time: st.ModTime(), Source: name, Detail: "unsaved buffer", Content: content})
+	c.AddVersion(core.Version{Path: path, Time: st.ModTime(), Source: name, Detail: "unsaved buffer" + host, Content: content})
 }
 
 // uriPath returns the path of a file URI, or of a file opened over a remote
-// connection, which has the same path on the machine it belongs to.
-func uriPath(uri string) (string, bool) {
+// connection. Such a file has the same path on the machine it belongs to, but
+// that may be another one, so host says which connection it was.
+func uriPath(uri string) (path, host string, ok bool) {
+	// net/url refuses the escaped authority "ssh-remote%2Bhost".
+	if rest, remote := strings.CutPrefix(uri, "vscode-remote://"); remote {
+		at := strings.IndexByte(rest, '/')
+		if at < 0 {
+			return "", "", false
+		}
+		path, err := url.PathUnescape(rest[at:])
+		authority, err2 := url.PathUnescape(rest[:at])
+		return path, " of " + authority, err == nil && err2 == nil
+	}
 	u, err := url.Parse(uri)
-	if err != nil || u.Scheme != "file" && u.Scheme != "vscode-remote" || u.Path == "" {
-		return "", false
+	if err != nil || u.Scheme != "file" || u.Path == "" {
+		return "", "", false
 	}
-	if u.Scheme == "file" && u.Host != "" {
-		return `\\` + u.Host + filepath.FromSlash(u.Path), true
+	if u.Host != "" {
+		return `\\` + u.Host + filepath.FromSlash(u.Path), "", true
 	}
-	return u.Path, true
+	return u.Path, "", true
 }
 
 func readFile(p string) ([]byte, bool) { return core.ReadFile(p) }

@@ -11,6 +11,7 @@ type options struct {
 	command   string
 	args      []string
 	before    time.Time
+	beforeArg string // as typed, to repeat it in suggestions
 	to        string
 	wait      time.Duration
 	overwrite bool
@@ -62,6 +63,7 @@ func parse(argv []string, now time.Time) (options, error) {
 			}
 			switch name {
 			case "--before":
+				o.beforeArg = v
 				o.before, err = parseTime(v, now)
 			case "--to":
 				if o.to = v; v == "" {

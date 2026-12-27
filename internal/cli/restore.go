@@ -42,6 +42,9 @@ func (w write) run(root *os.Root) (backup string, err error) {
 		return "", err
 	}
 	mode := fs.FileMode(0o666) // less what the umask takes away
+	if w.entry.Exec {
+		mode = 0o777
+	}
 	if private(name) {
 		mode = 0o600
 	}
@@ -52,6 +55,8 @@ func (w write) run(root *os.Root) (backup string, err error) {
 		return "", fmt.Errorf("%s exists", w.target)
 	case exists && !st.Mode().IsRegular():
 		return "", fmt.Errorf("%s is not a regular file", w.target)
+	case exists && st.Mode().Perm()&0o200 == 0:
+		return "", fmt.Errorf("%s is read-only", w.target)
 	case !exists && !errors.Is(err, fs.ErrNotExist):
 		return "", err
 	}
@@ -79,7 +84,8 @@ func (w write) run(root *os.Root) (backup string, err error) {
 		return "", err
 	}
 	if err := root.Rename(tmp, name); err != nil {
-		return "", fmt.Errorf("%w (nothing was replaced; %s is a copy of the file)", err, kept)
+		_ = root.Remove(kept)
+		return "", err
 	}
 	return filepath.Join(root.Name(), kept), nil
 }
