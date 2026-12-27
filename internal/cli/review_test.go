@@ -478,3 +478,29 @@ func TestFinalNewlineIsKept(t *testing.T) {
 		w.shows("x\n", "f")
 	}
 }
+
+func TestLinkInAProjectWithoutMarks(t *testing.T) {
+	for _, marked := range []bool{false, true} {
+		w := newWorld(t)
+		outside := filepath.Join(w.home, "outside")
+		w.must(os.MkdirAll(outside, 0o755))
+		if marked {
+			w.write(filepath.Join(outside, "go.mod"), "module x\n")
+		}
+		if err := os.Symlink(outside, w.path("src")); err != nil {
+			t.Skip("cannot create links here")
+		}
+		w.vscode("Code", "src/keys", "x\n", 5)
+		w.vscode("Code", "real/f", "x\n", 5)
+		for _, args := range [][]string{{"restore", "src/keys"}, {"restore", "src", "--yes"}, {"restore", "real", "--to", "src"}} {
+			if _, errs, code := w.run(args...); code != exitError || !strings.Contains(errs, "link") {
+				t.Errorf("marked %v, %v: exit %d %s", marked, args, code, errs)
+			}
+		}
+		for _, f := range []string{"keys", "f"} {
+			if _, err := os.Stat(filepath.Join(outside, f)); err == nil {
+				t.Errorf("wrote %s outside the project", f)
+			}
+		}
+	}
+}

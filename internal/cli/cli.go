@@ -595,7 +595,7 @@ func (a app) restore(ctx context.Context, o options) int {
 			return a.fail("%v", err)
 		}
 	}
-	if l := linked(source.Outermost(a.env.Home, s.scope.Existing()), root); l != "" {
+	if l := linked(a.trusted(s.scope.Existing()), root); l != "" {
 		return a.fail("%s is a link inside the project; name the folder it leads to", clean(l))
 	}
 	h := s.file()
@@ -610,6 +610,17 @@ func (a app) restore(ctx context.Context, o options) int {
 		return exitNothing
 	}
 	return a.restoreDir(s, o, root)
+}
+
+// trusted returns the folder below which links are not followed. The files that
+// mark a project may be missing or lie behind a link, so the working directory
+// counts as well if it is further up.
+func (a app) trusted(dir string) string {
+	top := source.Outermost(a.env.Home, dir)
+	if rel, err := filepath.Rel(mustCwd(), top); err == nil && filepath.IsLocal(rel) {
+		return mustCwd()
+	}
+	return top
 }
 
 func (a app) restoreFile(s scan, h *core.History, o options, root string) int {
