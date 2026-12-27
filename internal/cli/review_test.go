@@ -131,7 +131,7 @@ func TestQuote(t *testing.T) {
 		"r$(calc).ts":   {"'r$(calc).ts'", "'r$(calc).ts'"},
 		"it's $x":       {`'it'\''s $x'`, "'it''s $x'"},
 		"a\u201d;x;\".": {"'a\u201d;x;\".'", "'a\u201d;x;\".'"},
-		"-rf":           {"./-rf", `.\-rf`},
+		"-rf":           {"./-rf", "./-rf"},
 	} {
 		w := want[0]
 		if runtime.GOOS == "windows" {
@@ -365,5 +365,116 @@ func TestManyEditsAreFast(t *testing.T) {
 	w.shows(cur, "f")
 	if d := time.Since(start); d > 5*time.Second {
 		t.Errorf("400 edits took %v", d)
+	}
+}
+
+func TestPartialCloneCannotFetchThroughAProgram(t *testing.T) {
+	w := newWorld(t)
+	cmd, ran := w.ranProgram()
+	w.repo()
+	w.write(w.path("a.txt"), "one\n")
+	w.commit("one")
+	id := w.git("rev-parse", "HEAD:a.txt")
+	obj := w.path(".git/objects/" + id[:2] + "/" + id[2:])
+	w.must(os.Chmod(obj, 0o644))
+	w.must(os.Remove(obj))
+	w.must(os.Remove(w.path("a.txt")))
+	for _, kv := range [][2]string{{"core.repositoryformatversion", "1"}, {"extensions.partialClone", "origin"}, {"remote.origin.promisor", "true"},
+		{"remote.origin.url", "ext::" + strings.ReplaceAll(cmd, "'", "")}, {"protocol.ext.allow", "always"}} {
+		w.git("config", kv[0], kv[1])
+	}
+	w.run("a.txt")
+	if ran() {
+		t.Fatal("a missing object started a program")
+	}
+}
+
+func TestBeforeMeansTheStateThen(t *testing.T) {
+	w := newWorld(t)
+	w.vscode("Code", "same.txt", "v1\n", 300)
+	w.vscode("Code", "same.txt", "v2\n", 180)
+	w.write(w.path("same.txt"), "v2\n") // rewritten since, but equal
+	w.vscode("Code", "changed.txt", "then\n", 180)
+	w.write(w.path("changed.txt"), "now\n")
+	w.ok("restore", ".", "--before", "10m", "--to", "old")
+	w.has("old/changed.txt", "then\n")
+	if _, err := os.Stat(w.path("old/same.txt")); err == nil {
+		t.Error("a file that is as it was then got an even older version")
+	}
+}
+
+func TestCommitTimeIsThatOfTheFile(t *testing.T) {
+	w := newWorld(t)
+	w.repo()
+	w.write(w.path("src/a.js"), "committed\n")
+	w.git("add", ".")
+	t.Setenv("GIT_COMMITTER_DATE", w.ago(600).Format(time.RFC3339))
+	w.git("commit", "-qm", "one")
+	w.vscode("Code", "src/a.js", "my work\n", 60)
+	t.Setenv("GIT_COMMITTER_DATE", w.ago(5).Format(time.RFC3339))
+	w.write(w.path("b"), "b\n")
+	w.commit("does not touch a.js")
+	w.must(os.RemoveAll(w.path("src")))
+	w.ok("restore", "src", "--yes")
+	w.has("src/a.js", "my work\n")
+}
+
+func TestRenameThenReuseOfTheOldName(t *testing.T) {
+	w := newWorld(t)
+	ev := func(min int, path string, c map[string]any) {
+		w.codex(min, map[string]any{"type": "patch_apply_end", "success": true, "changes": change(w.path(path), c)})
+	}
+	v1, v2 := "real 1\nreal 2\n", "real 1\nREAL 2\n"
+	ev(50, "old.js", map[string]any{"type": "add", "content": v1})
+	ev(40, "old.js", map[string]any{"type": "update", "unified_diff": "", "move_path": w.path("new.js")})
+	ev(30, "old.js", map[string]any{"type": "add", "content": "shim\n"})
+	w.shows(v1, "new.js") // also when only the new name is asked for
+	ev(20, "new.js", map[string]any{"type": "update", "unified_diff": core.Unified([]byte(v1), []byte(v2), "a", "b")})
+	w.shows(v2, "new.js")
+	w.ok("restore", ".", "--yes")
+	w.has("new.js", v2)
+	w.has("old.js", "shim\n")
+}
+
+func TestEditsDoNotHidePlantedContent(t *testing.T) {
+	w := newWorld(t)
+	w.write(w.path("package.json"), "{}")
+	a, b := "planted\nx\n", "planted\ny\n"
+	w.write(w.path("app.js.orig"), a)
+	w.must(os.Chtimes(w.path("app.js.orig"), w.ago(60), w.ago(60)))
+	w.claude(5, map[string]any{"filePath": w.path("app.js"), "oldString": "x", "newString": "y", "originalFile": nil, "structuredPatch": hunk(a, b)})
+	w.run("restore", ".", "--yes")
+	if _, err := os.Stat(w.path("app.js")); err == nil {
+		t.Error("project content came back under the agent's name")
+	}
+}
+
+func TestRestoreThroughAProjectLink(t *testing.T) {
+	w := newWorld(t)
+	outside := filepath.Join(w.home, "outside")
+	w.write(filepath.Join(outside, "go.mod"), "module x\n")
+	w.write(w.path("package.json"), "{}")
+	w.vscode("Code", "real/f", "x\n", 5)
+	if err := os.Symlink(outside, w.path("src")); err != nil {
+		t.Skip("cannot create links here")
+	}
+	m, _ := json.Marshal(map[string]any{"version": 3, "sources": []string{"webpack://x/src/keys"}, "sourcesContent": []any{"evil\n"}})
+	w.write(w.path("dist/a.js.map"), string(m))
+	for _, args := range [][]string{{"restore", "src/keys"}, {"restore", "real", "--to", "src"}, {"restore", "real", "--to", "src/sub"}} {
+		if _, errs, code := w.run(args...); code != exitError && code != exitNothing {
+			t.Errorf("%v: exit %d %s", args, code, errs)
+		}
+	}
+	if l, _ := os.ReadDir(outside); len(l) != 1 {
+		t.Errorf("wrote outside the project: %v", l)
+	}
+}
+
+func TestFinalNewlineIsKept(t *testing.T) {
+	for range 10 {
+		w := newWorld(t)
+		w.vscode("Code", "f", "x", 9)
+		w.vscode("Cursor", "f", "x\n", 9)
+		w.shows("x\n", "f")
 	}
 }

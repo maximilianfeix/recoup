@@ -312,14 +312,20 @@ func TestSettledFilesAreLeftOut(t *testing.T) {
 	w.write(w.path(".gitignore"), ".env\n")
 	w.git("add", ".")
 	w.git("commit", "-qm", "one")
+	w.write(w.path("old-idea.ts"), "x\n")
+	w.commit("add")
+	w.must(os.Remove(w.path("old-idea.ts")))
+	w.commit("remove")
 	w.vscode("Code", "old-idea.ts", "x\n", 60*24*9)
+	w.vscode("Code", "never-committed.ts", "x\n", 60*24*9)
 	w.vscode("Code", ".env", "KEY=1\n", 60*24*9)
 	w.ok("restore", ".", "--yes")
 	if _, err := os.Stat(w.path(".env")); err != nil {
 		t.Error("an ignored file is never in a commit, so it must be restored")
 	}
+	w.has("never-committed.ts", "x\n") // git clean may have taken it
 	if _, err := os.Stat(w.path("old-idea.ts")); err == nil {
-		t.Error("a file deleted before the last commit came back")
+		t.Error("a file that a commit deleted came back")
 	}
 	w.ok("restore", ".", "--yes", "--all")
 	if _, err := os.Stat(w.path("old-idea.ts")); err != nil {

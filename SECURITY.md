@@ -22,6 +22,8 @@ project: expect an answer within about a week. Only the latest release is suppor
 - **Project content is not trusted.** Source maps and leftover copies come from the
   project's author. They never win over your editor's or agent's versions, and a
   folder restore leaves them out unless you say `--all` or `--to`.
+  Commits also come from the project's authors, but count as normal versions: check the
+  list before you restore in a repository you do not trust.
 - **Quiet about secrets.** Lists do not show content. Files that usually hold secrets,
   such as `.env`, are created readable only by you on Linux and macOS.
 

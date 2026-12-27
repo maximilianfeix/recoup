@@ -77,17 +77,38 @@ func (s Nearby) Scan(ctx context.Context, c *core.Collector) core.Report {
 // project finds the folder to search: the closest one with a sign of being a
 // project root. The home folder and a drive are never searched as a whole.
 func (s Nearby) project(dir string) (string, bool) {
-	tooWide := func(d string) bool {
-		return filepath.Dir(d) == d || core.Key(d) == core.Key(filepath.Clean(s.Env.Home))
-	}
-	for d := dir; !tooWide(d); d = filepath.Dir(d) {
-		for _, mark := range []string{".git", "package.json", "go.mod", "Cargo.toml", "pyproject.toml", "composer.json"} {
-			if exists(filepath.Join(d, mark)) {
-				return d, true
-			}
+	for d := dir; !tooWide(s.Env.Home, d); d = filepath.Dir(d) {
+		if marked(d) {
+			return d, true
 		}
 	}
-	return dir, !tooWide(dir)
+	return dir, !tooWide(s.Env.Home, dir)
+}
+
+// Outermost returns the highest folder at or above dir that looks like a
+// project, or dir. A project can contain links to other projects, so the
+// closest one is not enough to tell where a project ends.
+func Outermost(home, dir string) string {
+	top := dir
+	for d := dir; !tooWide(home, d); d = filepath.Dir(d) {
+		if marked(d) {
+			top = d
+		}
+	}
+	return top
+}
+
+func tooWide(home, d string) bool {
+	return filepath.Dir(d) == d || core.Key(d) == core.Key(filepath.Clean(home))
+}
+
+func marked(d string) bool {
+	for _, mark := range []string{".git", "package.json", "go.mod", "Cargo.toml", "pyproject.toml", "composer.json"} {
+		if exists(filepath.Join(d, mark)) {
+			return true
+		}
+	}
+	return false
 }
 
 func modTime(p string) time.Time {

@@ -78,7 +78,8 @@ type Collector struct {
 	tracked  []string
 	inHead   map[string]bool
 	headTime time.Time
-	ignored  func([]string) map[string]bool
+	removed  func(since time.Time) map[string]time.Time
+	extra    map[string]bool
 	tooBig   int
 	bytes    int
 	full     bool
@@ -105,12 +106,43 @@ func (c *Collector) intern(b []byte) ([]byte, bool) {
 
 // NewCollector returns an empty collector for scope.
 func NewCollector(scope Scope) *Collector {
-	return &Collector{Scope: scope, inHead: map[string]bool{}, contents: map[[32]byte][]byte{}}
+	return &Collector{Scope: scope, inHead: map[string]bool{}, contents: map[[32]byte][]byte{}, extra: map[string]bool{}}
+}
+
+// match is Scope.Match, but also accepts the paths given to Follow.
+func (c *Collector) match(p string) (string, bool) {
+	if m, ok := c.Scope.Match(p); ok {
+		return m, true
+	}
+	p = CleanPath(p)
+	return p, c.extra[Key(p)]
+}
+
+// Follow returns the other names that files in scope had, if there are any
+// that a scan with this collector left out, and a collector that takes them.
+func (c *Collector) Follow() (*Collector, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	next := NewCollector(c.Scope)
+	for k := range c.extra {
+		next.extra[k] = true
+	}
+	for _, p := range c.patches {
+		if p.MoveTo == "" {
+			continue
+		}
+		for _, name := range []string{p.Path, p.MoveTo} {
+			if _, ok := c.match(name); !ok {
+				next.extra[Key(CleanPath(name))] = true
+			}
+		}
+	}
+	return next, len(next.extra) > len(c.extra)
 }
 
 // AddVersion records v if its path is in scope.
 func (c *Collector) AddVersion(v Version) {
-	p, ok := c.Scope.Match(v.Path)
+	p, ok := c.match(v.Path)
 	if !ok || Forbidden(p) {
 		return
 	}
@@ -129,14 +161,12 @@ func (c *Collector) AddVersion(v Version) {
 
 // AddPatch records an edit that has no full content of its own.
 func (c *Collector) AddPatch(p Patch) {
-	path, ok := c.Scope.Match(p.Path)
-	if ok {
-		p.Path = path
-	}
+	var ok bool
+	p.Path, ok = c.match(p.Path)
 	if p.MoveTo != "" {
-		if to, in := c.Scope.Match(p.MoveTo); in {
-			p.MoveTo, ok = to, true
-		}
+		var in bool
+		p.MoveTo, in = c.match(p.MoveTo)
+		ok = ok || in
 	}
 	if !ok || Forbidden(p.Path) || Forbidden(p.MoveTo) {
 		return
@@ -164,11 +194,11 @@ func (c *Collector) TooBig() {
 }
 
 // SetRepo records what the last commit contains. tracked may name files
-// outside the scope: they compete for nameless blobs. ignored returns which of
-// some paths git ignores, or nil if it cannot tell.
-func (c *Collector) SetRepo(tracked []string, inHead map[string]bool, headTime time.Time, ignored func([]string) map[string]bool) {
+// outside the scope: they compete for nameless blobs. removed returns when
+// commits since a time deleted files, by path key.
+func (c *Collector) SetRepo(tracked []string, inHead map[string]bool, headTime time.Time, removed func(since time.Time) map[string]time.Time) {
 	c.mu.Lock()
-	c.tracked, c.inHead, c.headTime, c.ignored = tracked, inHead, headTime, ignored
+	c.tracked, c.inHead, c.headTime, c.removed = tracked, inHead, headTime, removed
 	c.mu.Unlock()
 }
 
@@ -196,9 +226,11 @@ type History struct {
 	Exists  bool
 	Entries []Entry
 	// Settled is set for a missing file that was probably removed on purpose:
-	// it was last seen before the last commit, which does not contain it, or an
-	// agent renamed it.
+	// a commit deleted it after it was last seen, or an agent renamed it.
 	Settled bool
+	// AsOf is set if the history was cut off at a time in the past. Unchanged
+	// means that the file on disk has not been written since then.
+	AsOf, Unchanged bool
 }
 
 // Other reports whether any version differs from the file on disk.
@@ -212,13 +244,23 @@ func (h History) Other() bool {
 }
 
 // Best returns the entry that a plain restore should use. Guesses are never
-// chosen, an empty file or a copy from the project folder only if nothing
+// chosen. If the file is already as it was at the time asked for, there is
+// nothing to restore. Otherwise an empty file or a copy from the project folder only if nothing
 // else survived.
 func (h History) Best() *Entry {
 	var planted, empty *Entry
+	if h.Unchanged {
+		return nil
+	}
 	for i := range h.Entries {
 		e := &h.Entries[i]
-		if e.Confidence == Guess || e.OnDisk {
+		if e.Confidence == Guess {
+			continue
+		}
+		if e.OnDisk {
+			if h.AsOf && !e.Planted {
+				return nil
+			}
 			continue
 		}
 		switch {
@@ -310,7 +352,7 @@ func (c *Collector) Build(ctx context.Context, before time.Time) Result {
 		known[g] = append(known[g], byPath[k]...)
 		if exists[k] && disk[k] != nil {
 			if st, err := os.Stat(name[k]); err == nil {
-				known[g] = append(known[g], Version{Time: st.ModTime(), Content: disk[k]})
+				known[g] = append(known[g], Version{Path: name[k], Time: st.ModTime(), Content: disk[k]})
 			}
 		}
 	}
@@ -327,36 +369,38 @@ func (c *Collector) Build(ctx context.Context, before time.Time) Result {
 	}
 	res.Unnamed = unnamed
 
-	var doubtful []string
+	var since time.Time // the oldest last sighting of a file that HEAD lacks
 	for k, vs := range byPath {
 		if _, ok := c.Scope.Match(name[k]); !ok {
 			continue // only seen because something was renamed or compared
 		}
-		h := History{Path: name[k], Exists: exists[k]}
+		h := History{Path: name[k], Exists: exists[k], AsOf: !before.IsZero()}
 		h.Entries = merge(vs, disk[k], exists[k], before)
 		if len(h.Entries) == 0 {
 			continue
 		}
-		if !h.Exists {
-			last := h.Entries[0].Time
-			if t, ok := moved[k]; ok && !last.After(t) {
-				h.Settled = true
-			} else if !c.headTime.IsZero() && !c.inHead[k] && last.Before(c.headTime) {
-				doubtful = append(doubtful, h.Path)
-			}
+		last := h.Entries[0].Time
+		if h.Exists && h.AsOf {
+			st, err := os.Stat(h.Path)
+			h.Unchanged = err == nil && !st.ModTime().After(before)
+		}
+		if t, ok := moved[k]; ok && !h.Exists && !last.After(t) && (before.IsZero() || !t.After(before)) {
+			h.Settled = true
+		}
+		if !h.Exists && !c.inHead[k] && last.Before(c.headTime) && (since.IsZero() || last.Before(since)) {
+			since = last
 		}
 		res.Histories = append(res.Histories, h)
 	}
-	if len(doubtful) > 0 && c.ignored != nil {
-		// An ignored file is in no commit, so its absence there means nothing.
-		if ignored := c.ignored(doubtful); ignored != nil {
-			settled := map[string]bool{}
-			for _, p := range doubtful {
-				settled[p] = !ignored[p]
-			}
-			for i := range res.Histories {
-				h := &res.Histories[i]
-				h.Settled = h.Settled || settled[h.Path]
+	if !since.IsZero() && c.removed != nil {
+		// Only a commit that deletes a file shows that it was done on purpose. A
+		// file that was never committed may have been lost.
+		removed := c.removed(since)
+		for i := range res.Histories {
+			h := &res.Histories[i]
+			t, ok := removed[Key(h.Path)]
+			if ok && !h.Exists && !c.inHead[Key(h.Path)] && !h.Entries[0].Time.After(t) && (before.IsZero() || !t.After(before)) {
+				h.Settled = true
 			}
 		}
 	}
@@ -406,6 +450,18 @@ func textKey(b []byte) [32]byte {
 	return sha256.Sum256(b)
 }
 
+// closer reports whether v is a better copy of the same text than e. Logs drop
+// carriage returns and final newlines, so the copy that has them wins.
+func closer(v Version, e Entry, t time.Time) bool {
+	if v.Confidence != e.Confidence {
+		return v.Confidence < e.Confidence
+	}
+	if len(v.Content) != len(e.Content) {
+		return len(v.Content) > len(e.Content)
+	}
+	return v.Time.After(t)
+}
+
 func merge(vs []Version, disk []byte, exists bool, before time.Time) []Entry {
 	type group struct {
 		Entry
@@ -421,9 +477,8 @@ func merge(vs []Version, disk []byte, exists bool, before time.Time) []Entry {
 		if g == nil {
 			g = &group{Entry: Entry{Confidence: v.Confidence, Content: v.Content, Planted: true}, bestTime: v.Time}
 			groups[k] = g
-		} else if v.Confidence < g.Confidence || v.Confidence == g.Confidence && bytes.Contains(v.Content, []byte("\r\n")) {
-			// Prefer the copy closest to the original bytes.
-			g.Confidence, g.Content = v.Confidence, v.Content
+		} else if closer(v, g.Entry, g.bestTime) {
+			g.Confidence, g.Content, g.bestTime = v.Confidence, v.Content, v.Time
 		}
 		if v.Time.After(g.Time) {
 			g.Time = v.Time

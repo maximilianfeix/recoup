@@ -27,6 +27,14 @@ type Patch struct {
 	MoveTo     string // the file's new path, if the edit also renamed it
 }
 
+// after is the file's path once the edit is done.
+func (p Patch) after() string {
+	if p.MoveTo != "" {
+		return p.MoveTo
+	}
+	return p.Path
+}
+
 // Replay turns patches into versions. A patch is applied forwards to the
 // version before it, or backwards to the version after it, and every result
 // becomes a starting point for the next patch. A patch only applies where all
@@ -81,7 +89,7 @@ const maxTries = 100
 
 func (r *replay) step(i int, forward bool) bool {
 	p := r.patches[i]
-	base, res, ok := r.closest(i, forward)
+	base, res, planted, ok := r.closest(i, forward)
 	if !ok {
 		return false
 	}
@@ -89,42 +97,49 @@ func (r *replay) step(i int, forward bool) bool {
 	if !forward {
 		before, after = res, base
 	}
-	r.add(p, p.Path, p.Time.Add(-time.Millisecond), "before an edit", before)
-	if p.MoveTo != "" {
-		r.add(p, p.MoveTo, p.Time, "after an edit", after)
-	} else {
-		r.add(p, p.Path, p.Time, "after an edit", after)
-	}
+	r.add(Version{Path: p.Path, Time: p.Time.Add(-time.Millisecond), Source: p.Source, Detail: "before an edit", Content: before, Planted: planted})
+	r.add(Version{Path: p.after(), Time: p.Time, Source: p.Source, Detail: "after an edit", Content: after, Planted: planted})
 	r.done[i] = true
 	return true
 }
 
-func (r *replay) add(p Patch, path string, t time.Time, detail string, content []byte) {
-	v := Version{Path: path, Time: t, Source: p.Source, Detail: detail, Confidence: Rebuilt, Content: content}
+func (r *replay) add(v Version) {
+	v.Confidence = Rebuilt
 	r.out = append(r.out, v)
-	at := sort.Search(len(r.known), func(k int) bool { return r.known[k].Time.After(t) })
+	at := sort.Search(len(r.known), func(k int) bool { return r.known[k].Time.After(v.Time) })
 	r.known = slices.Insert(r.known, at, v)
 }
 
 // closest finds the known version nearest in time to which patch i applies.
 // Going forwards it considers versions up to the edit, going backwards later
-// ones. It never looks past an edit that is still unresolved: that would
-// produce a file that never existed.
-func (r *replay) closest(i int, forward bool) (base, res []byte, ok bool) {
+// ones. It never looks past an edit that is still unresolved, because that
+// would produce a file that never existed, nor past a rename, because then the
+// same path meant another file.
+func (r *replay) closest(i int, forward bool) (base, res []byte, planted, ok bool) {
 	p := r.patches[i]
+	path := Key(p.Path)
+	if !forward {
+		path = Key(p.after())
+	}
 	after := sort.Search(len(r.known), func(k int) bool { return r.known[k].Time.After(p.Time) })
 	down, up := after-1, after
-	for tries := 0; tries < maxTries && r.ctx.Err() == nil; tries++ {
+	for tries := 0; tries < maxTries && r.ctx.Err() == nil; {
+		for down >= 0 && Key(r.known[down].Path) != path {
+			down--
+		}
+		for up < len(r.known) && Key(r.known[up].Path) != path {
+			up++
+		}
 		canDown := down >= 0
 		if canDown {
 			t := r.known[down].Time
 			if forward {
-				canDown = !r.gap(i, t, true)
+				canDown = !r.gap(i, path, t, true)
 			} else {
 				canDown = !t.Before(p.Time.Add(-skew))
 			}
 		}
-		canUp := !forward && up < len(r.known) && !r.gap(i, r.known[up].Time, false)
+		canUp := !forward && up < len(r.known) && !r.gap(i, path, r.known[up].Time, false)
 		var v Version
 		switch {
 		case canDown && (!canUp || p.Time.Sub(r.known[down].Time) <= r.known[up].Time.Sub(p.Time)):
@@ -134,27 +149,35 @@ func (r *replay) closest(i int, forward bool) (base, res []byte, ok bool) {
 			v = r.known[up]
 			up++
 		default:
-			return nil, nil, false
+			return nil, nil, false, false
 		}
+		tries++
 		if out, ok := p.Apply(v.Content, forward); ok {
-			return v.Content, out, true
+			return v.Content, out, v.Planted, true
 		}
 	}
-	return nil, nil, false
+	return nil, nil, false, false
 }
 
-// gap reports an unresolved edit between patch i and time t.
-func (r *replay) gap(i int, t time.Time, forward bool) bool {
+// gap reports an edit between patch i and time t that must not be crossed.
+func (r *replay) gap(i int, path string, t time.Time, forward bool) bool {
+	blocks := func(j int) bool {
+		p := r.patches[j]
+		if Key(p.Path) != path && Key(p.after()) != path {
+			return false
+		}
+		return !r.done[j] || p.MoveTo != ""
+	}
 	if forward {
 		for j := i - 1; j >= 0 && r.patches[j].Time.After(t); j-- {
-			if !r.done[j] {
+			if blocks(j) {
 				return true
 			}
 		}
 		return false
 	}
 	for j := i + 1; j < len(r.patches) && !r.patches[j].Time.After(t); j++ {
-		if !r.done[j] {
+		if blocks(j) {
 			return true
 		}
 	}

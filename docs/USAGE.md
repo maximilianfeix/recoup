@@ -19,7 +19,7 @@ there is no other.
 
 | Option | Meaning |
 |---|---|
-| `--before <time>` | ignore newer versions: `14:30`, `2h`, `3d`, `"2026-12-24 18:00"` |
+| `--before <time>` | ignore newer versions, and files that are the same now as then: `14:30`, `2h`, `3d`, `"2026-12-24 18:00"` |
 | `--to <folder>` | restore into another folder; never asks |
 | `--overwrite` | also replace files that exist; keeps `<name>.before-recoup` |
 | `-n`, `--dry-run` | show what `restore` would write |
@@ -44,6 +44,8 @@ the accident next to the project and compare:
 recoup restore . --before 10m --to ../rescued
 ```
 
+This writes only files that some tool kept a copy of and that are different now.
+
 **An agent rewrote my file.** `recoup <file>` shows a version "before an edit".
 Compare with `recoup diff <file> <n>`.
 
@@ -53,9 +55,9 @@ Compare with `recoup diff <file> <n>`.
 
 ## Questions
 
-**Why are some deleted files left out?** If a file was last seen before the last
-commit, and that commit does not contain it, you probably deleted it on purpose.
-`--all` shows it. Ignored files such as `.env` are always shown.
+**Why are some deleted files left out?** If a commit deleted the file
+after it was last seen, or an agent renamed it, that was probably on purpose. `--all`
+shows it. A file that was never committed is always shown.
 
 **Why does it say "the search stopped"?** Searching took longer than `--wait`.
 `restore` then writes nothing, because a better version could be in a place not

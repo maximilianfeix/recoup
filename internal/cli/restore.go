@@ -126,7 +126,7 @@ func keep(root *os.Root, name string, mode fs.FileMode) (string, error) {
 // project can bring its own links, and --to must not follow one unnoticed.
 func linked(project, p string) string {
 	rel, err := filepath.Rel(project, p)
-	if err != nil || !filepath.IsLocal(rel) {
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
 		return ""
 	}
 	at := project

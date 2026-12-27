@@ -23,8 +23,9 @@ version nearest in time to which a patch applies: an earlier one to run it forwa
 or a later one to undo it. The result can be the base for the next patch.
 
 Two rules keep it from inventing files. A patch applies only if every context and
-removed line is at the logged position. And it never looks past another edit that is
-not resolved yet. `TestReplayNeverInventsStates` checks this on random histories.
+removed line is at the logged position; for an edit logged without positions, the
+replaced text must occur exactly once. And it never looks past another edit of the
+file that is not resolved yet, or past a rename. `TestReplayNeverInventsStates` checks this on random histories.
 
 One gap remains: a change nobody logged, on lines no patch touches. That is why these
 versions are labelled *rebuilt* and never *exact*.

@@ -64,8 +64,8 @@ If nothing is found, recoup lists what it searched, so you know what is ruled ou
 ## Useful options
 
 ```sh
-recoup --before 14:30                  # as things were at half past two
-recoup restore . --before 2h --to old  # write an older state into another folder
+recoup --before 14:30                  # ignore everything after half past two
+recoup restore . --before 2h --to old  # write what differed 2 hours ago into another folder
 recoup restore . --dry-run             # only show what would be written
 recoup find "calculateTax"             # search all versions for a text you remember
 recoup src/cart.js --json              # for scripts

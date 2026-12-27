@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -155,6 +156,14 @@ func (a app) scan(ctx context.Context, path string, before time.Time) (scan, err
 	}
 	c := core.NewCollector(scope)
 	reports := source.Scan(ctx, source.All(a.env), c)
+	for range 3 { // a renamed file has a past under other names
+		next, more := c.Follow()
+		if !more || ctx.Err() != nil {
+			break
+		}
+		c = next
+		reports = source.Scan(ctx, source.All(a.env), c)
+	}
 	_, err = os.Stat(scope.Root)
 	s := scan{scope: scope, gone: err != nil, reports: reports, Result: c.Build(ctx, before)}
 	s.took, s.stopped = time.Since(start), ctx.Err()
@@ -484,6 +493,9 @@ func (a app) pick(s scan, h *core.History, args []string) (*core.Entry, error) {
 		if b := h.Best(); b != nil {
 			return b, nil
 		}
+		if h.AsOf {
+			return nil, errors.New("the file is already as it was then; name a version by its number")
+		}
 		return nil, errors.New("the only versions are the file as it is now, or guesses; name one by its number")
 	}
 	n, err := strconv.Atoi(strings.TrimPrefix(args[0], "#"))
@@ -582,9 +594,9 @@ func (a app) restore(ctx context.Context, o options) int {
 		if root, err = filepath.Abs(o.to); err != nil {
 			return a.fail("%v", err)
 		}
-		if l := linked(s.scope.Root, root); l != "" {
-			return a.fail("%s is a link inside the project; name the folder it leads to", clean(l))
-		}
+	}
+	if l := linked(source.Outermost(a.env.Home, s.scope.Existing()), root); l != "" {
+		return a.fail("%s is a link inside the project; name the folder it leads to", clean(l))
 	}
 	h := s.file()
 	if h != nil {
@@ -592,6 +604,10 @@ func (a app) restore(ctx context.Context, o options) int {
 	}
 	if len(o.args) == 2 {
 		return a.fail("a version number needs a file, and %s is a folder or unknown", clean(o.args[0]))
+	}
+	if s.gone && len(s.Histories) == 0 {
+		a.nothing(s, o.args[0])
+		return exitNothing
 	}
 	return a.restoreDir(s, o, root)
 }
@@ -847,17 +863,17 @@ func (a app) sources(ctx context.Context, o options) int {
 
 // quote makes a path safe to paste into a shell.
 func quote(p string) string {
-	p = clean(p)
+	p = filepath.ToSlash(clean(p)) // a backslash would vanish in Git Bash
 	if strings.HasPrefix(p, "-") {
-		p = "." + string(filepath.Separator) + p
+		p = "./" + p
 	}
 	plain := func(r rune) bool {
-		return unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("_-+=./:", r) || r == filepath.Separator
+		return unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("_-+=./:", r)
 	}
 	if strings.IndexFunc(p, func(r rune) bool { return !plain(r) }) < 0 {
 		return p
 	}
-	if filepath.Separator == '/' {
+	if runtime.GOOS != "windows" {
 		return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
 	}
 	// Double quotes work in every Windows shell, but PowerShell expands $ and

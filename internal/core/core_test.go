@@ -111,7 +111,7 @@ func TestReplayBothDirections(t *testing.T) {
 		patches = append(patches, Patch{Path: "f", Time: at(i * 10), Source: "s", Hunks: h})
 	}
 	for k := range states {
-		out, left := Replay(context.Background(), []Version{{Time: at(k*10 + 5), Content: []byte(states[k])}}, patches)
+		out, left := Replay(context.Background(), []Version{{Path: "f", Time: at(k*10 + 5), Content: []byte(states[k])}}, patches)
 		if left != 0 {
 			t.Fatalf("from state %d: %d patches left", k, left)
 		}

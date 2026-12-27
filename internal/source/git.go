@@ -58,13 +58,17 @@ var hardened = []string{
 	"-c", "core.fsmonitor=false",
 	"-c", "core.hooksPath=" + os.DevNull,
 	"-c", "core.quotePath=false",
+	"-c", "diff.relative=false",
 	"-c", "protocol.allow=never",
 }
 
 func (r repo) cmd(args ...string) *exec.Cmd {
 	all := append([]string{"-C", r.dir, "--no-pager"}, hardened...)
 	cmd := exec.CommandContext(r.ctx, "git", append(all, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1")
+	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1",
+		// Unlike protocol.allow, a repository cannot override this list of allowed
+		// transports. It is empty.
+		"GIT_ALLOW_PROTOCOL=")
 	cmd.WaitDelay = time.Second
 	return cmd
 }
@@ -308,7 +312,6 @@ type tree struct {
 // workTree compares HEAD, the index and the disk. Git could do that itself,
 // but then it may run filter programs the repository configures.
 func (r *repo) workTree(gitDir string) (out []gitFile, modules int) {
-	var short string
 	var when time.Time
 	files := map[string]*tree{}
 	get := func(p string) *tree {
@@ -319,11 +322,9 @@ func (r *repo) workTree(gitDir string) (out []gitFile, modules int) {
 	}
 	inHead := map[string]bool{}
 	var tracked []string
-	if head, err := r.out("log", "-1", "--format=%h %ct", "HEAD", "--"); err == nil {
+	if head, err := r.out("log", "-1", "--format=%ct", "HEAD", "--"); err == nil {
 		r.hasHead = true
-		var unix string
-		short, unix, _ = strings.Cut(strings.TrimSpace(head), " ")
-		when = parseUnix(unix)
+		when = parseUnix(head)
 		wantExt := ""
 		if st, err := os.Stat(r.scope.Root); err != nil || !st.IsDir() {
 			wantExt = filepath.Ext(r.scope.Root)
@@ -389,17 +390,69 @@ func (r *repo) workTree(gitDir string) (out []gitFile, modules int) {
 			out = append(out, gitFile{p, t.index, "staged", mtime, t.exec})
 		}
 	}
-	r.c.SetRepo(tracked, inHead, when, r.ignored)
+	r.c.SetRepo(tracked, inHead, when, r.removed)
 
 	var mu sync.Mutex
+	changed := map[string]string{} // path to object
 	each(r.ctx, check, func(p string) {
 		if t := files[p]; !unchanged(p, *t, written) {
 			mu.Lock()
-			out = append(out, gitFile{p, t.head, "last commit " + short, when, t.headExec})
+			changed[p] = t.head
 			mu.Unlock()
 		}
 	})
+	for p, last := range r.lastCommits(changed) {
+		out = append(out, gitFile{p, changed[p], last.detail, last.time, files[p].headExec})
+	}
 	return out, modules
+}
+
+// lastCommits finds the commit that last changed each file. HEAD's own time
+// would make old content look newer than work that was never committed.
+func (r repo) lastCommits(paths map[string]string) map[string]gitFile {
+	out := map[string]gitFile{}
+	if len(paths) == 0 {
+		return out
+	}
+	ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
+	defer cancel()
+	r.ctx = ctx
+	cmd := r.cmd("log", "--name-only", "--no-renames", "--root", "-z", "--no-ext-diff", "--format=%x01%ct %h%x00", "HEAD", "--", r.spec)
+	pipe, err := cmd.StdoutPipe()
+	if err == nil {
+		err = cmd.Start()
+	}
+	var cur gitFile
+	if err == nil {
+		br := bufio.NewReaderSize(pipe, 1<<16)
+		for len(out) < len(paths) {
+			tok, err := br.ReadString(0)
+			if err != nil {
+				break
+			}
+			tok = strings.TrimLeft(strings.TrimSuffix(tok, "\x00"), "\n")
+			if h, ok := strings.CutPrefix(tok, "\x01"); ok {
+				unix, short, _ := strings.Cut(h, " ")
+				cur = gitFile{time: parseUnix(unix), detail: "last commit " + short}
+				continue
+			}
+			p, ok := r.abs(tok)
+			if _, want := paths[p]; ok && want {
+				if _, seen := out[p]; !seen {
+					out[p] = cur
+				}
+			}
+		}
+		cancel()
+		_ = cmd.Wait()
+	}
+	// Whatever was not reached is older than the last commit that was read.
+	for p := range paths {
+		if _, ok := out[p]; !ok {
+			out[p] = gitFile{time: cur.time, detail: "committed"}
+		}
+	}
+	return out
 }
 
 // seen returns what the index remembers about the file on disk.
@@ -449,27 +502,20 @@ func blobID(b []byte, hexLen int) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// ignored returns those of the paths that git ignores.
-func (r repo) ignored(paths []string) map[string]bool {
-	rels := map[string]string{}
-	var in strings.Builder
-	for _, p := range paths {
-		if rel, err := filepath.Rel(r.dir, p); err == nil {
-			rels[filepath.ToSlash(rel)] = p
-			in.WriteString(filepath.ToSlash(rel) + "\x00")
-		}
-	}
-	cmd := r.cmd("check-ignore", "--stdin", "-z", "--no-index")
-	cmd.Stdin = strings.NewReader(in.String())
-	b, err := cmd.Output()
-	var ee *exec.ExitError
-	if err != nil && (!errors.As(err, &ee) || ee.ExitCode() != 1) { // 1 means none
-		return nil
-	}
-	out := map[string]bool{}
-	for _, rel := range strings.Split(string(b), "\x00") {
-		if p, ok := rels[rel]; ok {
-			out[p] = true
+// removed returns when commits since a time deleted files, by path key.
+func (r repo) removed(since time.Time) map[string]time.Time {
+	b, _ := r.out("log", "--diff-filter=D", "--name-only", "--no-renames", "-m", "-z", "--no-ext-diff", "--full-history",
+		"--since="+strconv.FormatInt(since.Unix()-1, 10), "--format=%x01%ct%x00", "HEAD", "--", r.spec)
+	out := map[string]time.Time{}
+	var when time.Time
+	for _, tok := range strings.Split(b, "\x00") {
+		tok = strings.TrimLeft(tok, "\n")
+		if unix, ok := strings.CutPrefix(tok, "\x01"); ok {
+			when = parseUnix(unix)
+		} else if p, ok := r.abs(tok); ok && tok != "" {
+			if k := core.Key(p); when.After(out[k]) {
+				out[k] = when
+			}
 		}
 	}
 	return out
@@ -487,11 +533,12 @@ func (r repo) dangling() (commits, blobs []string, objects int, err error) {
 		if len(f) < 3 || f[0] != "dangling" {
 			continue
 		}
-		objects++
 		switch f[1] {
 		case "commit":
+			objects++
 			commits = append(commits, f[2])
 		case "blob":
+			objects++
 			blobs = append(blobs, f[2])
 		}
 	}
@@ -609,5 +656,9 @@ func parseUnix(s string) time.Time {
 	if err != nil {
 		return time.Time{}
 	}
-	return time.Unix(n, 0)
+	// A commit can claim any date. One from the future would always win.
+	if t := time.Unix(n, 0); t.Before(time.Now()) {
+		return t
+	}
+	return time.Now()
 }
