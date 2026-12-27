@@ -1,0 +1,31 @@
+import fs from "node:fs";import path from "node:path";import opentype from "opentype.js";import { Resvg } from "@resvg/resvg-js";
+const out=process.argv[2];fs.mkdirSync(out,{recursive:true});
+const load=w=>{const b=fs.readFileSync(`node_modules/@ibm/plex-mono/fonts/complete/woff/IBMPlexMono-${{400:"Regular",500:"Medium",700:"Bold"}[w]}.woff`);return opentype.parse(b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength))};
+const F={4:load(400),5:load(500),7:load(700)};
+const text=(s,x,y,size,w,fill,track=0)=>{let d="",cx=x;for(const ch of s){d+=F[w].getPath(ch,cx,y,size).toPathData(2);cx+=F[w].getAdvanceWidth(ch,size)+track}return `<path fill="${fill}" d="${d}"/>`};
+const width=(s,size,w,track=0)=>[...s].reduce((a,c)=>a+F[w].getAdvanceWidth(c,size)+track,0)-track;
+const C={ink:"#12241D",paper:"#F4F0E6",orange:"#FF5C1A",mutedL:"#5B6B63",mutedD:"#9DB0A6"};
+// The mark on a 64 grid: an r made of blocks, the last one on its way back.
+const mark=(main,acc,x=0,y=0,s=1)=>`<g transform="translate(${x} ${y}) scale(${s})"><path fill="${main}" d="M8 18h14.5v12.5H8zM8 32h14.5v12.5H8zM8 46h14.5v12.5H8zM24 18h12.5v12.5H24z"/><rect x="41.5" y="7" width="13" height="13" fill="${acc}" transform="rotate(16 48 13.5)"/></g>`;
+const svg=(w,h,body,label="recoup")=>`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" role="img" aria-label="${label}">${body}</svg>\n`;
+const save=(n,s,pngW)=>{fs.writeFileSync(path.join(out,n+".svg"),s);if(pngW){fs.writeFileSync(path.join(out,n+".png"),new Resvg(s,{fitTo:{mode:"width",value:pngW}}).render().asPng())}};
+const word=(main,acc)=>mark(main,acc,0,0,1.5)+text("recoup",106,81,72,7,main,-3);
+const ww=Math.ceil(106+width("recoup",72,7,-3)+8);
+save("logo",svg(ww,96,word(C.ink,C.orange)),ww*3);
+save("logo-light",svg(ww,96,word(C.ink,C.orange)));
+save("logo-dark",svg(ww,96,word(C.paper,C.orange)),ww*3);
+save("logo-mono",svg(ww,96,word("#000","#000")));
+save("icon",svg(64,64,`<rect width="64" height="64" rx="12" fill="${C.ink}"/>`+mark(C.paper,C.orange)),512);
+save("favicon",svg(64,64,mark(C.orange,C.orange)));
+const tag="Every version your machine still remembers.";
+const banner=(m,mu)=>svg(1280,300,mark(m,C.orange,165,54,2.9)+text("recoup",385,190,128,7,m,-6)+text(tag,391,244,27,4,mu));
+save("banner-light",banner(C.ink,C.mutedL));save("banner-dark",banner(C.paper,C.mutedD),1280);
+const rows=[["1","5 min ago","41","VS Code"],["2","12 min ago","38","Claude Code, before an edit"],["3","1 h ago","33","git, dropped stash"]];
+let sp=`<rect width="1280" height="640" fill="${C.ink}"/>`+mark(C.paper,C.orange,72,64,2.2)+text("recoup",236,176,104,7,C.paper,-5)+text("Lost a file? Your editor, your coding agent",80,284,33,5,C.paper)+text("and git probably still have it.",80,330,33,5,C.paper);
+sp+=text("$ recoup src/cart.js",80,426,26,5,C.orange);
+rows.forEach((r,i)=>{const y=474+i*42;sp+=text(r[0],96,y,24,5,C.orange)+text(r[1],140,y,24,4,C.paper)+text(r[2].padStart(3),350,y,24,4,C.mutedD)+text(r[3],440,y,24,4,C.paper)});
+save("social-preview",svg(1280,640,sp,"recoup finds lost files"),1280);
+// contact sheet for checking small sizes on both backgrounds
+const small=[16,24,32,48,96].map((s,i)=>`<g transform="translate(${20+i*110} 20) scale(${s/64})"><rect width="64" height="64" rx="12" fill="${C.ink}"/>${mark(C.paper,C.orange)}</g><g transform="translate(${20+i*110} 130) scale(${s/64})">${mark(C.ink,C.orange)}</g>`).join("");
+const sheet=svg(1280,900,`<rect width="1280" height="900" fill="#fff"/>${small}<g transform="translate(600 40)">${word(C.ink,C.orange)}</g><g transform="translate(0 240)">${banner(C.ink,C.mutedL).replace(/<\/?svg[^>]*>/g,"")}</g><rect y="560" width="1280" height="340" fill="#0d1117"/><g transform="translate(0 580)">${banner(C.paper,C.mutedD).replace(/<\/?svg[^>]*>/g,"")}</g>`);
+fs.writeFileSync("sheet.png",new Resvg(sheet).render().asPng());
